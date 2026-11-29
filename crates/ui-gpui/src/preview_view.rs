@@ -458,8 +458,9 @@ pub(crate) struct PreviewView {
     md_list: ListState,
     /// The document `md_list` was reset for.
     md_doc: Option<Arc<MdDoc>>,
-    /// The markdown rows still need their estimated height (set once the list's width and the look are known).
-    md_estimate_pending: bool,
+    /// The list width and scale the markdown rows' estimated height was set for; `None` = not set for this document.
+    /// GPUI drops every row height when the list's width changes, so a new width sets the estimate again.
+    md_estimate: Option<(f32, f32)>,
     /// The code block whose Copy button shows `Copied`, with the timer that puts the label back.
     copied: Option<(usize, Task<()>)>,
     /// The Undo bar: its text, the number of the close it belongs to and the timer that hides it.
@@ -612,7 +613,7 @@ impl PreviewView {
             md_look: None,
             flipped: false,
             char_px_cache: None,
-            md_estimate_pending: false,
+            md_estimate: None,
             wheel_acc: 0.0,
             frame_images: Vec::new(),
             md_width: 0.0,
@@ -663,7 +664,7 @@ impl PreviewView {
             // A new parse of the same file (a live reload) keeps the place; another file starts at the top.
             let top = self.md_doc.is_some().then(|| self.md_list.logical_scroll_top());
             self.md_list.reset(doc.rows.len());
-            self.md_estimate_pending = true;
+            self.md_estimate = None;
             if let Some(top) = top.filter(|_| !doc.rows.is_empty()) {
                 let item_ix = top.item_ix.min(doc.rows.len() - 1);
                 self.md_list.scroll_to(ListOffset { item_ix, ..top });
@@ -870,14 +871,14 @@ impl PreviewView {
             self.md_look = Some(look);
         }
         // Rows not yet measured get an estimated height, so the scrollbar is about right before they are seen.
-        if self.md_estimate_pending {
-            let width = f32::from(self.md_list.viewport_bounds().size.width);
+        let width = f32::from(self.md_list.viewport_bounds().size.width);
+        if self.md_estimate != Some((width, scaled.ui_scale)) {
             if width <= 0.0 {
                 // The list has not been laid out yet: try again on the next frame.
                 window.request_animation_frame();
                 return;
             }
-            self.md_estimate_pending = false;
+            self.md_estimate = Some((width, scaled.ui_scale));
             let estimate = preview_markdown::average_row_height(doc, scaled.ui_scale, width, char_px);
             let top = self.md_list.logical_scroll_top();
             self.md_list.reset_with_uniform_height(doc.rows.len(), px(estimate));

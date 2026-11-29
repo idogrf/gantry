@@ -364,14 +364,14 @@ fn claude_with(dir: &Path, context: &MenuContext) -> Option<MenuItem> {
     Some(MenuItem::Submenu { label: "New Claude here with".into(), items })
 }
 
-/// Copy folder path · Open folder · Open in VS Code; on a remote host only "Copy folder path (on <host>)".
+/// Copy folder path · Open dir · Open in VS Code; on a remote host only "Copy folder path (on <host>)".
 fn folder_items(dir: &Path, vscode: Vec<String>, host: &HostId) -> Vec<MenuItem> {
     if let Some(name) = host.remote_name() {
         return vec![entry(&format!("Copy folder path (on {name})"), MenuAction::Copy(dir.display().to_string()))];
     }
     vec![
         entry("Copy folder path", MenuAction::Copy(dir.display().to_string())),
-        entry("Open folder", MenuAction::OpenFolder(dir.to_path_buf())),
+        entry("Open dir", MenuAction::OpenFolder(dir.to_path_buf())),
         entry("Open in VS Code", MenuAction::OpenInVsCode(vscode)),
     ]
 }
@@ -576,19 +576,37 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
     Some(tidy(items))
 }
 
-/// The menu of a preview pane's file tab or body: `file` = the file's id when a tab was clicked, `copy` = the id of
-/// the file whose text can be copied (the clicked tab's, else the shown file's), if it is text. A `holding` pane has
-/// no list to edit, so only Copy is offered.
-pub fn preview_menu(leaf: NodeId, file: Option<&str>, copy: Option<&str>, holding: bool) -> Vec<MenuItem> {
+/// The menu of a preview pane's file tab or body: `file` = the clicked tab's id and path on `host`, `copy` = the id
+/// of the file whose text can be copied (the clicked tab's, else the shown file's), if it is text. A clicked tab also
+/// offers Copy file path and Open dir (its folder; this machine only). A `holding` pane has no list to edit.
+pub fn preview_menu(
+    leaf: NodeId,
+    file: Option<(&str, &Path)>,
+    host: &HostId,
+    copy: Option<&str>,
+    holding: bool,
+) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if let Some(id) = copy {
         items.push(entry("Copy file contents", MenuAction::CopyFileContents { leaf, id: id.to_string() }));
-        items.push(MenuItem::Separator);
     }
+    if let Some((_, path)) = file {
+        let text = path.display().to_string();
+        match host.remote_name() {
+            Some(name) => items.push(entry(&format!("Copy file path (on {name})"), MenuAction::Copy(text))),
+            None => {
+                items.push(entry("Copy file path", MenuAction::Copy(text)));
+                if let Some(dir) = path.parent() {
+                    items.push(entry("Open dir", MenuAction::OpenFolder(dir.to_path_buf())));
+                }
+            }
+        }
+    }
+    items.push(MenuItem::Separator);
     if holding {
         return tidy(items);
     }
-    if let Some(id) = file {
+    if let Some((id, _)) = file {
         items.push(entry("Remove from list", MenuAction::RemoveSentFile { leaf, id: id.to_string() }));
     }
     items.push(entry("Clear all files from this session", MenuAction::ClearSentFiles(leaf)));
@@ -775,23 +793,54 @@ mod tests {
         let row = Row::new(RowKind::Pane { entry, tone, note });
         let items = labels(&row_menu(&row, &|_| false, &two_dirs(None)).unwrap());
         assert_eq!(items.last().map(String::as_str), Some("Close pane"));
-        for banned in ["Rename…", "Copy session id", "Copy folder path", "Open folder", "Open in VS Code"] {
+        for banned in ["Rename…", "Copy session id", "Copy folder path", "Open dir", "Open in VS Code"] {
             assert!(!items.iter().any(|l| l == banned), "{banned}");
         }
     }
 
     #[test]
+    fn preview_menu_on_a_remote_host_copies_the_path_only() {
+        let host = HostId::named("build-box");
+        let items = preview_menu(3, Some(("f1", Path::new("/srv/app/notes.md"))), &host, None, true);
+        assert_eq!(labels(&items), ["Copy file path (on build-box)"]);
+        assert!(matches!(&items[0], MenuItem::Entry(e) if e.action == MenuAction::Copy("/srv/app/notes.md".into())));
+    }
+
+    #[test]
+    fn preview_menu_opens_the_files_dir() {
+        let items = preview_menu(3, Some(("f1", Path::new("/work/docs/plan.md"))), &HostId::local(), None, true);
+        assert!(
+            items.iter().any(
+                |item| matches!(item, MenuItem::Entry(e) if e.action == MenuAction::OpenFolder("/work/docs".into()))
+            )
+        );
+    }
+
+    #[test]
     fn preview_menu_offers_copy_only_for_text() {
+        let local = HostId::local();
+        let file = Some(("f1", Path::new("/work/docs/plan.md")));
         assert_eq!(
-            labels(&preview_menu(3, Some("f1"), Some("f1"), false)),
-            ["Copy file contents", "│", "Remove from list", "Clear all files from this session"]
+            labels(&preview_menu(3, file, &local, Some("f1"), false)),
+            [
+                "Copy file contents",
+                "Copy file path",
+                "Open dir",
+                "│",
+                "Remove from list",
+                "Clear all files from this session"
+            ]
         );
-        assert_eq!(labels(&preview_menu(3, None, None, false)), ["Clear all files from this session"]);
+        assert_eq!(labels(&preview_menu(3, None, &local, None, false)), ["Clear all files from this session"]);
         assert_eq!(
-            labels(&preview_menu(3, Some("f1"), None, false)),
-            ["Remove from list", "Clear all files from this session"]
+            labels(&preview_menu(3, None, &local, Some("f1"), false)),
+            ["Copy file contents", "│", "Clear all files from this session"]
         );
-        let items = preview_menu(3, Some("f2"), Some("f2"), false);
+        assert_eq!(
+            labels(&preview_menu(3, file, &local, None, false)),
+            ["Copy file path", "Open dir", "│", "Remove from list", "Clear all files from this session"]
+        );
+        let items = preview_menu(3, Some(("f2", Path::new("/w/a.md"))), &local, Some("f2"), false);
         assert!(matches!(
             &items[0],
             MenuItem::Entry(e) if e.action == MenuAction::CopyFileContents { leaf: 3, id: "f2".into() }
@@ -800,8 +849,9 @@ mod tests {
 
     #[test]
     fn holding_menus_have_no_list_entries() {
-        assert_eq!(labels(&preview_menu(3, Some("f1"), Some("f1"), true)), ["Copy file contents"]);
-        assert!(preview_menu(3, Some("f1"), None, true).is_empty());
+        let local = HostId::local();
+        assert_eq!(labels(&preview_menu(3, None, &local, Some("f1"), true)), ["Copy file contents"]);
+        assert!(preview_menu(3, None, &local, None, true).is_empty());
     }
 
     #[test]
@@ -887,7 +937,7 @@ mod tests {
                 "Split down",
                 "│",
                 "Copy folder path",
-                "Open folder",
+                "Open dir",
                 "Open in VS Code",
                 "│",
                 "Rename…",
@@ -958,7 +1008,7 @@ mod tests {
                 "Mark as unread",
                 "│",
                 "Copy folder path",
-                "Open folder",
+                "Open dir",
                 "Open in VS Code",
                 "│",
                 "Rename…",
@@ -1005,7 +1055,7 @@ mod tests {
                 "Open preview",
                 "Copy session id",
                 "Copy folder path",
-                "Open folder",
+                "Open dir",
                 "Open in VS Code",
                 "Rename…",
                 "│",
@@ -1031,7 +1081,7 @@ mod tests {
         let items = row_menu(&row, ALONE, &MenuContext::default()).unwrap();
         assert_eq!(
             labels(&items),
-            ["Take over…", "│", "Copy session id", "Copy folder path", "Open folder", "Open in VS Code"]
+            ["Take over…", "│", "Copy session id", "Copy folder path", "Open dir", "Open in VS Code"]
         );
         let MenuItem::Entry(take) = &items[0] else { panic!() };
         assert!(take.accent);
@@ -1068,7 +1118,7 @@ mod tests {
                 "│",
                 "Copy session id",
                 "Copy folder path",
-                "Open folder",
+                "Open dir",
                 "Open in VS Code",
                 "│",
                 "Close tab"
@@ -1084,12 +1134,12 @@ mod tests {
     fn a_new_claude_pane_and_a_shell_have_their_menus() {
         assert_eq!(
             labels(&row_menu(&pane_row(true, false), ALONE, &MenuContext::default()).unwrap()),
-            ["Rename…", "│", "Copy session id", "Copy folder path", "Open folder", "Open in VS Code", "│", "Close tab"]
+            ["Rename…", "│", "Copy session id", "Copy folder path", "Open dir", "Open in VS Code", "│", "Close tab"]
         );
         let shell = row_menu(&pane_row(false, false), ALONE, &MenuContext::default()).unwrap();
         assert_eq!(
             labels(&shell),
-            ["Rename…", "│", "Copy folder path", "Open folder", "Open in VS Code", "│", "Close tab"]
+            ["Rename…", "│", "Copy folder path", "Open dir", "Open in VS Code", "│", "Close tab"]
         );
     }
 
@@ -1104,7 +1154,7 @@ mod tests {
                 "Recent sessions here",
                 "│",
                 "Copy folder path",
-                "Open folder",
+                "Open dir",
                 "Open in VS Code"
             ]
         );
@@ -1363,7 +1413,7 @@ mod tests {
         let row = remote_session_row(SessionState::Managed { pane: 1 }, Tone::Idle, Some(4));
         let items = row_menu(&row, &|_| false, &two_dirs(None)).unwrap();
         let shown = labels(&items);
-        for hidden in ["Open folder", "Open in VS Code", "New Claude here with ▸"] {
+        for hidden in ["Open dir", "Open in VS Code", "New Claude here with ▸"] {
             assert!(!shown.contains(&hidden.to_string()), "{hidden} in {shown:?}");
         }
         for kept in ["Copy folder path (on devbox)", "Copy session id", "Close pane"] {

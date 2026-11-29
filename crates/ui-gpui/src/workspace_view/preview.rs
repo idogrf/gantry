@@ -1152,8 +1152,15 @@ impl WorkspaceView {
                 let active = self.active_file(leaf, cx).map(|(_, id)| id);
                 let target = file.clone().or(active);
                 let copy = target.filter(|id| self.has_source(leaf, id, cx));
+                let path = file.as_ref().and_then(|id| {
+                    let model = self.previews.get(&leaf)?.view.read(cx).model();
+                    model.tabs.iter().find(|tab| &tab.id == id).map(|tab| tab.path.clone())
+                });
+                let host =
+                    self.workspace.leaves.get(&leaf).map(|entry| entry.host.clone()).unwrap_or_else(HostId::local);
+                let clicked = file.as_deref().zip(path.as_deref());
                 self.open_preview_menu(
-                    preview_menu(leaf, file.as_deref(), copy.as_deref(), self.workspace.is_holding(leaf)),
+                    preview_menu(leaf, clicked, &host, copy.as_deref(), self.workspace.is_holding(leaf)),
                     *position,
                     window,
                     cx,

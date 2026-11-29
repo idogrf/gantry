@@ -19,7 +19,7 @@ use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment,
     ListHorizontalSizingBehavior, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
-    SharedString, Task, UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::*, px, rgb, svg,
+    SharedString, Task, UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::*, px, rgb, rgba, svg,
     uniform_list,
 };
 use preview_doc::markdown::{DocImage, ImageSrc, LinkTarget, MdDoc, RowKind};
@@ -1884,7 +1884,8 @@ impl PreviewView {
                             .rounded(px(RADIUS_SMALL))
                             .invisible()
                             .group_hover(group, |style| style.visible())
-                            .hover(|style| style.bg(rgb(theme.tokens.line)))
+                            // Red like the sidebar rows' close button.
+                            .hover(|style| style.bg(rgba((theme.tokens.danger << 8) | 0x24)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
@@ -1893,7 +1894,12 @@ impl PreviewView {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(svg().path(CLOSE_ICON).size(theme.ui(10.)).text_color(rgb(theme.tokens.muted))),
+                            .child(
+                                svg()
+                                    .path(CLOSE_ICON)
+                                    .size(theme.ui(10.))
+                                    .text_color(rgba((theme.tokens.danger << 8) | 0xc7)),
+                            ),
                     )
                     .tooltip(hover_card::tooltip(card))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::Activate(activate.clone()))))

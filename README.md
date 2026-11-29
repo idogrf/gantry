@@ -38,6 +38,14 @@ Drag a tab from the sidebar onto a pane to split it, or drag a pane by its heade
 
 ![Dragging tabs into a view as panes, then swapping two panes](docs/images/pane-drag.gif)
 
+### Preview pane
+
+Claude can show you files. When it sends a document, a screenshot or a chart, it opens in a pane beside its
+session: markdown GitHub style, code with syntax colors, images with zoom. Files reload while you look at them, and
+a chip and a pop-up tell you when a new one arrives. Gantry only reads the files; it never changes them.
+
+![A guide Claude sent, open in the preview pane beside its session](docs/images/preview-pane.png)
+
 ### Recent sessions and search
 
 Find a past session by title, or search inside conversations (your prompts and Claude's replies). Sort by recency,
@@ -109,12 +117,13 @@ in a hand-editable `settings.json` that applies live.
 - Linux x86_64 (glibc 2.35 or newer: Ubuntu 22.04+, Fedora) and macOS on Apple Silicon. Windows is not available yet.
 - Gantry is GPU-rendered, so it needs working graphics drivers.
 - Claude Code must be installed. Gantry runs your own `claude` and does not replace it.
+- The preview pane needs Claude Code 2.1.332 or newer.
 - SSH hosts must be Linux x86_64.
 - The macOS build is not notarized (see Install).
 
 ## Privacy
 
-Gantry reads Claude's session files on your machine, read-only, to show status and search. It has no telemetry and
+Gantry reads Claude's session files on your machine, read-only, to show status and search, and the files Claude sends to the preview pane, also read-only. It has no telemetry and
 sends nothing about you or your sessions anywhere. The only network call it makes itself is a check of this
 project's GitHub releases for a newer version, when it opens and every few hours; turn it off in Settings > Window > Updates. SSH connections go only to
 the hosts you add.

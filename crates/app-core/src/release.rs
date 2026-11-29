@@ -205,9 +205,21 @@ pub fn parse_bold(line: &str) -> Inline {
     out
 }
 
-/// `body` as blocks: `#` lines are headings, `- ` and `* ` lines bullets, blank lines gaps, the rest plain lines.
+/// `body` as blocks: `#` lines are headings, `- ` and `* ` lines bullets, blank lines gaps, the rest plain lines. A
+/// line that is only a markdown image (`![alt](url)`) is left out with the blank line after it: the card draws no
+/// images.
 pub fn notes_blocks(body: &str) -> Vec<NotesBlock> {
+    let is_image = |line: &str| {
+        let line = line.trim();
+        line.starts_with("![") && line.ends_with(')')
+    };
+    let mut after_image = false;
     body.lines()
+        .filter(|line| {
+            let skip = is_image(line) || (after_image && line.trim().is_empty());
+            after_image = is_image(line);
+            !skip
+        })
         .map(|line| {
             let line = line.trim_end();
             if line.trim().is_empty() {
@@ -371,6 +383,16 @@ mod tests {
             ]
         );
         assert!(notes_blocks("").is_empty());
+    }
+
+    #[test]
+    fn notes_blocks_skip_images_and_the_blank_line_after_them() {
+        use NotesBlock::*;
+        assert_eq!(
+            notes_blocks("- a\n\n![Shot](https://x/y.png)\n\n### Fixed\n  ![b](c)  \n- d"),
+            vec![Bullet(parse_bold("a")), Gap, Heading("Fixed".into()), Bullet(parse_bold("d"))]
+        );
+        assert_eq!(notes_blocks("see ![b](c) here"), vec![Line(parse_bold("see ![b](c) here"))]);
     }
 
     #[test]

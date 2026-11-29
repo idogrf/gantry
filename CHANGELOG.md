@@ -5,6 +5,13 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-29
+
+### Added
+- **Preview pane** - Claude can show you files. Documents, screenshots and charts it sends open in a pane beside its session: markdown, code and images with zoom, reloaded as they change, on SSH hosts too. A chip and a pop-up tell you when a file arrives, and the Files button in the title bar opens it. Needs Claude Code 2.1.332 or newer. Needs a daemon restart; SSH hosts need the new gantryd.
+
+![The preview pane showing a guide Claude sent, beside its session](https://github.com/idogrf/gantry/raw/v0.16.0/docs/images/preview-pane.png)
+
 ## [0.15.0] - 2026-11-22
 
 **TL;DR** Gantry can now install new versions by itself (turn it on in Settings > Window > Updates), and you finish with one click on Restart and update. You can also rename a Claude session from the side panel and change how unread sessions look.

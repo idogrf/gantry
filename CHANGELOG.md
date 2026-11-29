@@ -24,7 +24,7 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Files button** - A Files chip in the title bar (beside the Git chip) and a file icon in the header of each pane of a split tab open the preview of that session and close it again. A dot shows a file you have not seen. The preview opens even before the session has sent a file.
 - **All files** - The end of the preview's tab row lists every file the session sent, open and closed; click a closed one to bring it back. A preview with every file closed lists them too, and closing a file offers Undo for a few seconds.
 - **Text size in the preview** - Markdown and text files have − / + at the bottom of the preview (Ctrl+wheel works too, Cmd+wheel on macOS); one size for every file, kept in settings.json as preview.textSize.
-- **Close file tabs with a middle click** - A middle click on a file tab of the preview removes it from the list, like its ×.
+- **Close file tabs with a middle click or the keyboard** - A middle click on a file tab of the preview removes it from the list, like its ×; so do Ctrl+W and Ctrl+D while the preview is focused, and with no file open they close the preview.
 
 ### Fixed
 - **Claude started from a Claude session** - A Claude pane of a Gantry that was started from inside a Claude Code session saves its transcript again. Needs a daemon restart.

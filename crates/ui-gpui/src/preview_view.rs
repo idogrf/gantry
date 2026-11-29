@@ -466,6 +466,8 @@ pub(crate) struct PreviewView {
     undo: Option<(String, u64, Task<()>)>,
     /// Counts the closes shown, so an old timer never hides a newer bar.
     undo_gen: u64,
+    /// The Undo bar is fading out (its last `FADE_CARD` before it goes).
+    undo_fading: bool,
     /// The ⇄ toggle: the document's direction is flipped. Reset when the active file changes, kept on a reload.
     flipped: bool,
     /// The measured `char_px` with what it was measured for (UI scale bits, font family, size bits).
@@ -606,6 +608,7 @@ impl PreviewView {
             copied: None,
             undo: None,
             undo_gen: 0,
+            undo_fading: false,
             md_look: None,
             flipped: false,
             char_px_cache: None,
@@ -718,23 +721,40 @@ impl PreviewView {
     pub(crate) fn show_undo(&mut self, label: String, cx: &mut Context<Self>) {
         self.undo_gen += 1;
         let generation = self.undo_gen;
+        let fade = crate::theme::FADE_CARD;
         let timer = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(UNDO_MS)).await;
+            cx.background_executor().timer(Duration::from_millis(UNDO_MS).saturating_sub(fade)).await;
+            let shown = |this: &Self| this.undo.as_ref().is_some_and(|(_, shown, _)| *shown == generation);
+            let fading = this.update(cx, |this, cx| {
+                let still = shown(this);
+                if still {
+                    this.undo_fading = true;
+                    cx.notify();
+                }
+                still
+            });
+            if !matches!(fading, Ok(true)) {
+                return;
+            }
+            cx.background_executor().timer(fade).await;
             this.update(cx, |this, cx| {
-                if this.undo.as_ref().is_some_and(|(_, shown, _)| *shown == generation) {
+                if shown(this) {
                     this.undo = None;
+                    this.undo_fading = false;
                     cx.notify();
                 }
             })
             .ok();
         });
         self.undo = Some((label, generation, timer));
+        self.undo_fading = false;
         cx.notify();
     }
 
     /// Hide the Undo bar without undoing (its files no longer belong to the pane's session).
     pub(crate) fn hide_undo(&mut self, cx: &mut Context<Self>) {
         if self.undo.take().is_some() {
+            self.undo_fading = false;
             cx.notify();
         }
     }
@@ -742,33 +762,79 @@ impl PreviewView {
     /// Hide the Undo bar and ask the workspace to bring the files back.
     fn undo_close(&mut self, cx: &mut Context<Self>) {
         if self.undo.take().is_some() {
+            self.undo_fading = false;
             cx.emit(PreviewEvent::Undo);
             cx.notify();
         }
     }
 
     /// The Undo bar: what closed and an Undo button, bottom center above the text size bar.
-    fn undo_bar(&self, label: &str, has_text_size: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn undo_bar(
+        &self,
+        label: &str,
+        has_text_size: bool,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let bottom = if has_text_size { 48. } else { 12. };
-        div().absolute().left_0().right_0().bottom(theme.ui(bottom)).flex().justify_center().child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme.ui(8.))
-                .p(theme.ui(3.))
-                .pl(theme.ui(10.))
-                .rounded(px(RADIUS_SMALL))
-                .bg(rgb(theme.tokens.raised))
-                .border_1()
-                .border_color(rgb(theme.tokens.line))
-                .text_xs()
-                .font_family(UI_FONT)
-                .text_color(rgb(theme.tokens.text))
-                .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
-                .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
-                .child(label.to_string())
-                .child(self.zoom_button("undo-close", "Undo", theme, cx, |this, cx| this.undo_close(cx))),
-        )
+        let generation = self.undo_gen;
+        let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
+        let card = div()
+            .flex()
+            .items_center()
+            .gap(theme.ui(8.))
+            .p(theme.ui(3.))
+            .pl(theme.ui(10.))
+            .rounded(px(RADIUS_SMALL))
+            .bg(rgb(theme.tokens.raised))
+            .border_1()
+            .border_color(rgb(theme.tokens.line))
+            .text_xs()
+            .font_family(UI_FONT)
+            .text_color(rgb(theme.tokens.text))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+            .child(label.to_string())
+            .child(self.undo_button(theme, cx));
+        use gpui::AnimationExt as _;
+        let card = if self.undo_fading && animate {
+            card.with_animation(
+                ("preview-undo-out", generation),
+                gpui::Animation::new(crate::theme::FADE_CARD).with_easing(app_core::split_tree::ease_out_cubic),
+                |card, progress| card.opacity(1.0 - progress),
+            )
+            .into_any_element()
+        } else {
+            crate::theme::fade_in(card, ("preview-undo-in", generation), crate::theme::FadeKind::Card, animate)
+        };
+        div().absolute().left_0().right_0().bottom(theme.ui(bottom)).flex().justify_center().child(card)
+    }
+
+    /// The Undo bar's button, in the accent color so it stands out.
+    fn undo_button(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let hover = app_core::theme_colors::deepen(theme.tokens.accent, 0.45);
+        div()
+            .id("undo-close")
+            .px(theme.ui(10.))
+            .h(theme.ui(22.))
+            .flex()
+            .items_center()
+            .rounded(px(RADIUS_SMALL))
+            .bg(rgb(theme.tokens.accent))
+            .text_color(rgb(theme.tokens.on_accent))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.emit(PreviewEvent::Focused);
+                    this.undo_close(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child("Undo")
     }
 
     /// Measure the settings markdown rows depend on once per frame; a change remeasures the list, so the heights of
@@ -2181,7 +2247,17 @@ impl Render for PreviewView {
             .flex_col()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = &event.keystroke;
-                if key.key == "delete" && !key.modifiers.modified() {
+                let ctrl_only =
+                    key.modifiers.control && !key.modifiers.shift && !key.modifiers.alt && !key.modifiers.platform;
+                if (key.key == "w" || key.key == "d") && ctrl_only {
+                    // Like closing a pane: the active file tab, or with none open (or a pane holding one file),
+                    // the preview itself.
+                    match this.model.active.clone().filter(|_| !this.model.holding) {
+                        Some(id) => cx.emit(PreviewEvent::Remove(id)),
+                        None => cx.emit(PreviewEvent::Close),
+                    }
+                    cx.stop_propagation();
+                } else if key.key == "delete" && !key.modifiers.modified() {
                     if let Some(id) = this.model.active.clone() {
                         cx.emit(PreviewEvent::Remove(id));
                         cx.stop_propagation();
@@ -2242,7 +2318,9 @@ impl Render for PreviewView {
                     .min_h_0()
                     .bg(rgb(theme.tokens.terminal))
                     .child(body)
-                    .when_some(undo_label, |pane, label| pane.child(self.undo_bar(&label, has_text_size, &theme, cx)))
+                    .when_some(undo_label, |pane, label| {
+                        pane.child(self.undo_bar(&label, has_text_size, &theme, window, cx))
+                    })
                     .when(has_text_size, |pane| {
                         pane.child(self.text_size_wheel(cx)).child(self.text_size_bar(&theme, cx))
                     }),

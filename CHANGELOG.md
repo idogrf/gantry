@@ -5,6 +5,8 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-29
+
 ### Added
 - **Preview pane** - Claude can show you files. Documents, screenshots and charts it sends open in a pane beside its session: markdown, code and images with zoom, reloaded as they change, on SSH hosts too. A chip and a pop-up tell you when a file arrives, and the Files button in the title bar opens it. Needs Claude Code 2.1.332 or newer. Needs a daemon restart; SSH hosts need the new gantryd.
 

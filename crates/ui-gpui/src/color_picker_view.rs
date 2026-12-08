@@ -229,6 +229,7 @@ impl Render for ColorPickerView {
         let title = match self.target {
             ColorTarget::Pane(_) => "Tab color",
             ColorTarget::Project(_) => "Project color",
+            ColorTarget::MarkedBorder => "Working on border",
             ColorTarget::Status(tone) => match tone {
                 Tone::NeedsInput => "Needs input color",
                 Tone::Working => "Working color",

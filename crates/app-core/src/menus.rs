@@ -171,6 +171,8 @@ pub enum ColorTarget {
     Project(PathBuf),
     /// A status fill in Settings, by its tone.
     Status(Tone),
+    /// The working-on border in Settings.
+    MarkedBorder,
 }
 
 /// One pickable menu entry.

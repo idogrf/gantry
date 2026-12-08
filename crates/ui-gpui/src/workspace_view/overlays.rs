@@ -416,6 +416,7 @@ impl WorkspaceView {
                 .map(|tint| tint.value(theme.preset))
                 .or_else(|| self.leaf_project_color(*leaf, cx)),
             ColorTarget::Project(root) => theme.project(root),
+            ColorTarget::MarkedBorder => cx.global::<SettingsStore>().settings().marked_border,
             ColorTarget::Status(tone) => {
                 let fills = &cx.global::<SettingsStore>().settings().status_fills;
                 let stored = match tone {
@@ -442,6 +443,10 @@ impl WorkspaceView {
                     ColorTarget::Project(root) => SettingsStore::update(cx, |settings| {
                         settings.project_colors.folders.insert(root.clone(), *tint);
                     }),
+                    ColorTarget::MarkedBorder => {
+                        let color = Some(tint.value(crate::theme::theme(cx).preset));
+                        SettingsStore::update(cx, |settings| settings.marked_border = color);
+                    }
                     ColorTarget::Status(tone) => {
                         let fill = Some(tint.value(crate::theme::theme(cx).preset));
                         SettingsStore::update(cx, |settings| {
@@ -652,6 +657,7 @@ impl WorkspaceView {
                     SettingsEvent::CancelUpdate => this.cancel_self_update(cx),
                     SettingsEvent::RestartToUpdate => this.restart_and_update(cx),
                     SettingsEvent::CustomColor(tone) => this.show_color_picker(ColorTarget::Status(*tone), window, cx),
+                    SettingsEvent::CustomMarkedBorder => this.show_color_picker(ColorTarget::MarkedBorder, window, cx),
                     SettingsEvent::HostRenamed { from, to, reconnect } => {
                         this.host_renamed(&HostId::named(from), &HostId::named(to), *reconnect, window, cx)
                     }

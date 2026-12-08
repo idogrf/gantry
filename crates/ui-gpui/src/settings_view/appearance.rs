@@ -135,6 +135,14 @@ fn selection_choices(preset: Preset) -> [u32; 4] {
     }
 }
 
+/// The working-on border colors offered besides Automatic, each readable against the sidebar.
+fn marked_choices(preset: Preset) -> [u32; 4] {
+    match preset {
+        Preset::Mist => [0xe5b65c, 0xffffff, 0xb79cff, 0xff7eb6],
+        Preset::MistLight => [0xa8740f, 0x1c2333, 0x6b3fd4, 0xd4206c],
+    }
+}
+
 /// "3 folders have a color you picked." ("1 folder has" in the singular).
 fn picked_text(count: usize) -> String {
     if count == 1 {
@@ -409,6 +417,16 @@ impl SettingsView {
         let swatches = div().flex().gap(theme.ui(8.)).children(swatches.collect::<Vec<_>>());
         let selection_reset =
             self.reset_slot("reset-selection", 0, settings, |s| s.selection, |s, v| s.selection = v, window, cx);
+        let marked = self.marked_border_swatches(theme, settings, window, cx);
+        let marked_reset = self.reset_slot(
+            "reset-marked-border",
+            0,
+            settings,
+            |s| s.marked_border,
+            |s, v| s.marked_border = v,
+            window,
+            cx,
+        );
         let animate = settings.animate_ui;
         let animate_toggle =
             self.switch("animate-ui", 0, animate, window, cx, change(move |settings| settings.animate_ui = !animate));
@@ -434,8 +452,81 @@ impl SettingsView {
                     swatches,
                     selection_reset,
                 ),
+                row(
+                    theme,
+                    "\"Working on\" border",
+                    "The border on rows you mark with a double-click. Automatic follows each session's status color.",
+                    marked,
+                    marked_reset,
+                ),
             ],
         )
+    }
+
+    /// Automatic (four quarters in the status shades), the fixed colors, then "+" for the color picker.
+    fn marked_border_swatches(
+        &mut self,
+        theme: &Theme,
+        settings: &Settings,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let picked = settings.marked_border;
+        let quarter = |tone: Tone| div().size_full().bg(rgb(theme.tone(tone).dot));
+        let automatic = self
+            .pressable(
+                "marked-swatch",
+                0,
+                picked.is_none().then_some(theme.tokens.text),
+                window,
+                cx,
+                change(|settings| settings.marked_border = None),
+            )
+            .size(theme.ui(28.))
+            .rounded(px(RADIUS_SMALL))
+            .border_2()
+            .overflow_hidden()
+            .flex()
+            .flex_wrap()
+            .children(
+                [Tone::Working, Tone::NeedsInput, Tone::Done, Tone::Idle].map(|tone| quarter(tone).w_1_2().h_1_2()),
+            );
+        let fixed = marked_choices(theme.preset)
+            .into_iter()
+            .enumerate()
+            .map(|(index, color)| {
+                self.pressable(
+                    "marked-swatch",
+                    index + 1,
+                    (picked == Some(color)).then_some(theme.tokens.text),
+                    window,
+                    cx,
+                    change(move |settings| settings.marked_border = Some(color)),
+                )
+                .size(theme.ui(28.))
+                .rounded(px(RADIUS_SMALL))
+                .bg(rgb(color))
+                .border_2()
+            })
+            .collect::<Vec<_>>();
+        let custom = self
+            .pressable(
+                "marked-custom",
+                0,
+                Some(theme.tokens.muted),
+                window,
+                cx,
+                handler(|_, _, cx| cx.emit(SettingsEvent::CustomMarkedBorder)),
+            )
+            .size(theme.ui(28.))
+            .rounded(px(RADIUS_SMALL))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(theme.tokens.muted))
+            .child("+");
+        div().flex().gap(theme.ui(8.)).child(automatic).children(fixed).child(custom)
     }
 
     fn panes_group(&mut self, theme: &Theme, settings: &Settings, window: &Window, cx: &mut Context<Self>) -> Div {

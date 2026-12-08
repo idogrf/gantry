@@ -312,6 +312,9 @@ impl WorkspaceView {
                     // Saved before the stop, so a quit before the exit still finds it paused.
                     self.workspace.set_paused(leaf, true);
                     self.save(cx);
+                    if self.unseen.remove(&leaf).is_some() {
+                        self.sync_unseen(cx);
+                    }
                     if let Some(client) = self.client(&key.host) {
                         client.kill(key.pane);
                     }

@@ -1562,6 +1562,9 @@ impl SidebarView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        // Without a badge the close button's slot cancels the row's gap while it is shut; inside the wrapper below
+        // that has no gap to cancel, so the wrapper does it instead.
+        let shut = badge.is_none();
         let close = self.close_button(index, badge, theme, cx);
         let Some(action) = menus::hover_action(&self.rows[index]) else { return close };
         let (icon, color, tip) = match action {
@@ -1591,12 +1594,13 @@ impl SidebarView {
                     cx.stop_propagation();
                 }),
             );
-        let (open, gap) = (theme.ui(20.), theme.ui(4.));
+        let (open, gap, row_gap) = (theme.ui(20.), theme.ui(4.), theme.ui(8.));
         Some(
             div()
                 .flex_none()
                 .flex()
                 .items_center()
+                .when(shut, |wrapper| wrapper.ml(-row_gap).group_hover(group.clone(), |style| style.ml(px(0.))))
                 .child(
                     div()
                         .flex_none()

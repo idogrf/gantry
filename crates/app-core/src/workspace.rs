@@ -918,11 +918,12 @@ impl Workspace {
         self.leaves.get(&leaf).is_some_and(|leaf| leaf.marked)
     }
 
-    /// Pause a pane or clear the mark. True when the mark changed.
+    /// Pause a pane or clear the mark; pausing also drops its unread mark. True when the mark changed.
     pub fn set_paused(&mut self, leaf: NodeId, paused: bool) -> bool {
         match self.leaves.get_mut(&leaf) {
             Some(found) if found.paused != paused => {
                 found.paused = paused;
+                found.unread &= !paused;
                 true
             }
             _ => false,
@@ -3713,6 +3714,15 @@ mod tests {
         assert!(ws.set_paused(a, true));
         assert!(!ws.set_paused(a, true), "unchanged");
         assert_eq!(ws.finished_leaves(), vec![b]);
+    }
+
+    #[test]
+    fn pausing_drops_the_unread_mark() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        ws.set_unread(a, true);
+        ws.set_paused(a, true);
+        assert!(!ws.is_unread(a), "a paused pane has nothing new to read");
     }
 
     #[test]

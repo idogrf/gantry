@@ -1677,12 +1677,13 @@ impl SidebarView {
         // A row marked as working on: its border color (from its status colors; a shell row has none).
         let marked = self.marked_leaf(row).is_some_and(|(_, marked)| marked);
         let mark = marked.then(|| {
-            let colors = match &row.kind {
-                RowKind::Session { tone, .. } => Some(theme.tone(*tone)),
-                RowKind::Pane { entry, tone, .. } if entry.claude => Some(theme.tone(*tone)),
+            let tone = match &row.kind {
+                RowKind::Session { tone, .. } => Some(*tone),
+                RowKind::Pane { entry, tone, .. } if entry.claude => Some(*tone),
                 _ => None,
             };
-            marked_border(theme.marked_border, colors.as_ref(), theme.tokens.accent)
+            let colors = tone.map(|tone| (tone, theme.tone(tone)));
+            marked_border(theme.marked_border, colors.as_ref().map(|(tone, c)| (*tone, c)), theme.tokens.accent)
         });
         // The visible part of a row: a rounded pill; the selection ring is drawn outside it.
         let pill = |fill: Option<u32>| {
@@ -1959,8 +1960,8 @@ impl SidebarView {
                                 .children(lead_mark(*tone, &colors, &theme))
                                 .child(
                                     title(session_title(session).to_string())
-                                        .when(*tone == Tone::NeedsInput, |title| {
-                                            title.font_weight(FontWeight::SEMIBOLD)
+                                        .when_some(title_weight(marked, *tone), |title, weight| {
+                                            title.font_weight(weight)
                                         }),
                                 )
                                 .when(container, |line| line.child(container_icon(colors.ink, &theme)))
@@ -2855,6 +2856,12 @@ impl Render for SidebarView {
     }
 }
 
+/// The weight of a session row's title: bold when marked as working on, else semibold while it needs input, else the
+/// default.
+fn title_weight(marked: bool, tone: Tone) -> Option<FontWeight> {
+    if marked { Some(FontWeight::BOLD) } else { (tone == Tone::NeedsInput).then_some(FontWeight::SEMIBOLD) }
+}
+
 /// Whether a row has its close button (and config badge) at this compact `amount`: not on a compact tile, where
 /// they are invisible and must not take clicks.
 fn close_slot_shown(amount: f32) -> bool {
@@ -2871,7 +2878,6 @@ fn lerp(from: f32, to: f32, amount: f32) -> f32 {
     from + (to - from) * amount
 }
 
-/// `color` (`0xRRGGBB`) at `opacity` (0..1) as `rgba` bits.
 /// The working-on border inside a marked row's pill: a 2.5 px edge in `color` and, inside it, a 1.5 px glow of the same
 /// color at a quarter strength.
 fn marked_rings(color: u32) -> [gpui::Div; 2] {
@@ -2889,6 +2895,7 @@ fn marked_rings(color: u32) -> [gpui::Div; 2] {
     [ring(0., 2.5, with_opacity(color, 1.)), ring(2.5, 1.5, with_opacity(color, 0.25))]
 }
 
+/// `color` (`0xRRGGBB`) at `opacity` (0..1) as `rgba` bits.
 fn with_opacity(color: u32, opacity: f32) -> u32 {
     (color << 8) | (opacity.clamp(0., 1.) * 255.).round() as u32
 }
@@ -3026,6 +3033,14 @@ fn applied_filter(text: &str, amount: f32) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marked_title_is_bold_even_when_it_needs_input() {
+        assert_eq!(title_weight(true, Tone::NeedsInput), Some(FontWeight::BOLD));
+        assert_eq!(title_weight(true, Tone::Idle), Some(FontWeight::BOLD));
+        assert_eq!(title_weight(false, Tone::NeedsInput), Some(FontWeight::SEMIBOLD));
+        assert_eq!(title_weight(false, Tone::Working), None);
+    }
 
     #[test]
     fn compact_tiles_have_no_close_slot_and_the_list_does_not_feed_the_hosts_fold() {

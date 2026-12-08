@@ -258,6 +258,12 @@ fn default_tone_colors(preset: Preset, tone: Tone) -> ToneColors {
     ToneColors { fill, ink, dot }
 }
 
+/// The border of a row marked as working on: the `picked` color, else (automatic) the stronger shade of the row's
+/// status (`row`) when it has a fill, else `accent` (shells and Closed rows have no fill).
+pub fn marked_border(picked: Option<u32>, row: Option<&ToneColors>, accent: u32) -> u32 {
+    picked.or_else(|| row.filter(|row| row.fill.is_some()).map(|row| row.dot)).unwrap_or(accent)
+}
+
 /// The colors of `tone` in `preset`, with the user's fills applied (via [`derive`]) where set and readable.
 pub fn tone_colors(preset: Preset, fills: &StatusFills, tone: Tone) -> ToneColors {
     let custom = match tone {
@@ -426,6 +432,39 @@ mod tests {
 
     use super::*;
     use crate::snapshot::Rgb;
+
+    #[test]
+    fn marked_border_picked_wins_on_every_row() {
+        let working = tone_colors(Preset::Mist, &StatusFills::default(), Tone::Working);
+        let closed = tone_colors(Preset::Mist, &StatusFills::default(), Tone::Closed);
+        assert_eq!(marked_border(Some(0xe5b65c), Some(&working), 0x9ecbff), 0xe5b65c);
+        assert_eq!(marked_border(Some(0xe5b65c), Some(&closed), 0x9ecbff), 0xe5b65c);
+        assert_eq!(marked_border(Some(0xe5b65c), None, 0x9ecbff), 0xe5b65c);
+    }
+
+    #[test]
+    fn marked_border_automatic_is_the_status_shade_on_a_filled_row() {
+        let shade = |tone| marked_border(None, Some(&tone_colors(Preset::Mist, &StatusFills::default(), tone)), 1);
+        assert_eq!(shade(Tone::Working), 0x4f8fd6);
+        assert_eq!(shade(Tone::NeedsInput), 0xc9773d);
+        assert_eq!(shade(Tone::Done), 0x4c9e6b);
+        assert_eq!(shade(Tone::Idle), 0x97a1b6);
+    }
+
+    #[test]
+    fn marked_border_automatic_is_the_accent_on_a_row_without_fill() {
+        let closed = tone_colors(Preset::Mist, &StatusFills::default(), Tone::Closed);
+        assert_eq!(marked_border(None, Some(&closed), 0x9ecbff), 0x9ecbff);
+        assert_eq!(marked_border(None, None, 0x9ecbff), 0x9ecbff);
+    }
+
+    #[test]
+    fn marked_border_follows_a_custom_status_fill() {
+        let fills = StatusFills { working: Some(0xffe08a), ..StatusFills::default() };
+        let working = tone_colors(Preset::Mist, &fills, Tone::Working);
+        assert_eq!(marked_border(None, Some(&working), 0x9ecbff), working.dot);
+        assert_ne!(working.dot, 0x4f8fd6);
+    }
 
     const PRESETS: [Preset; 2] = [Preset::Mist, Preset::MistLight];
     const TONES: [Tone; 7] =

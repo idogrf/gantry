@@ -67,6 +67,8 @@ pub enum MenuAction {
     RenameTab(usize),
     /// Close one pane.
     ClosePane(NodeId),
+    /// Pause the Claude pane `leaf` (after a confirm): stop it and keep the pane.
+    Pause(NodeId),
     /// Open (or show) the preview pane that follows the Claude pane `leaf`.
     OpenPreview(NodeId),
     /// Make a sent file the active tab of the preview pane `leaf`.
@@ -490,6 +492,24 @@ fn working_on_item(context: &MenuContext) -> Option<MenuItem> {
     })
 }
 
+/// The action of the button beside a row's × on hover: Pause on a live Gantry Claude row, Resume on a paused one,
+/// none for every other row (shells, previews, sessions outside Gantry, ended or away panes, headings).
+pub fn hover_action(row: &Row) -> Option<MenuAction> {
+    match &row.kind {
+        RowKind::Session { tone: Tone::Paused, leaf: Some(leaf), .. } => Some(MenuAction::Continue(*leaf)),
+        RowKind::Pane { tone: Tone::Paused, entry, .. } => Some(MenuAction::Continue(entry.leaf)),
+        RowKind::Session { session, tone, leaf: Some(leaf), .. }
+            if matches!(session.state, SessionState::Managed { .. }) && *tone != Tone::Closed =>
+        {
+            Some(MenuAction::Pause(*leaf))
+        }
+        RowKind::Pane { entry, .. } if entry.claude && !entry.ended && !entry.offline && !entry.preview => {
+            Some(MenuAction::Pause(entry.leaf))
+        }
+        _ => None,
+    }
+}
+
 /// "Mark as read" for an unread pane, "Mark as unread" for an idle one.
 fn read_mark_item(leaf: NodeId, unread: bool) -> MenuItem {
     if unread {
@@ -531,7 +551,7 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
                         items.push(MenuItem::Separator);
                     }
                 }
-                (SessionState::Closed, Some(leaf)) if *tone == Tone::Closed => {
+                (SessionState::Closed, Some(leaf)) if matches!(tone, Tone::Closed | Tone::Paused) => {
                     items.push(accented("Resume conversation", MenuAction::Continue(*leaf)));
                     items.push(MenuItem::Separator);
                 }
@@ -775,6 +795,7 @@ mod tests {
             project: None,
             preview: false,
             marked: false,
+            paused: false,
         };
         Row::new(RowKind::Pane { entry, tone: if ended { Tone::Closed } else { Tone::Idle }, note: String::new() })
     }
@@ -974,6 +995,47 @@ mod tests {
         );
         let MenuItem::Entry(last) = items.last().unwrap() else { panic!() };
         assert_eq!(last.action, MenuAction::CloseTab(2));
+    }
+
+    #[test]
+    fn hover_action_pauses_only_live_gantry_claude_rows() {
+        let running = SessionState::Managed { pane: 1 };
+        assert_eq!(hover_action(&session_row(running, Tone::Idle, Some(4))), Some(MenuAction::Pause(4)));
+        assert_eq!(hover_action(&session_row(running, Tone::Working, Some(4))), Some(MenuAction::Pause(4)));
+        assert_eq!(hover_action(&session_row(running, Tone::Closed, Some(4))), None, "host away or ended");
+        assert_eq!(hover_action(&session_row(SessionState::Closed, Tone::Closed, Some(4))), None);
+        let external = session_row(SessionState::External { pid: Some(9) }, Tone::Elsewhere, None);
+        assert_eq!(hover_action(&external), None);
+        assert_eq!(hover_action(&pane_row(true, false)), Some(MenuAction::Pause(7)));
+        assert_eq!(hover_action(&pane_row(false, false)), None, "a shell");
+        assert_eq!(hover_action(&pane_row(true, true)), None, "ended");
+        let mut offline = pane_row(true, false);
+        let mut preview = pane_row(true, false);
+        if let (RowKind::Pane { entry: away, .. }, RowKind::Pane { entry: shown, .. }) =
+            (&mut offline.kind, &mut preview.kind)
+        {
+            away.offline = true;
+            shown.preview = true;
+        }
+        assert_eq!(hover_action(&offline), None, "host away");
+        assert_eq!(hover_action(&preview), None, "a preview pane");
+    }
+
+    #[test]
+    fn a_paused_row_hovers_resume() {
+        let row = session_row(SessionState::Closed, Tone::Paused, Some(4));
+        assert_eq!(hover_action(&row), Some(MenuAction::Continue(4)));
+        let items = row_menu(&row, ALONE, &MenuContext::default()).unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MenuItem::Entry(entry) if entry.label == "Resume conversation" && entry.action == MenuAction::Continue(4)
+        )));
+        let mut pane = pane_row(true, true);
+        if let RowKind::Pane { entry, tone, .. } = &mut pane.kind {
+            entry.paused = true;
+            *tone = Tone::Paused;
+        }
+        assert_eq!(hover_action(&pane), Some(MenuAction::Continue(7)));
     }
 
     #[test]

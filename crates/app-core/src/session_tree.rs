@@ -30,6 +30,8 @@ pub enum Tone {
     Elsewhere,
     /// Not running.
     Closed,
+    /// Paused by the user: not running, kept on purpose until the user resumes it.
+    Paused,
 }
 
 /// A pane of the layout, for the list (Claude panes and shells).
@@ -63,6 +65,8 @@ pub struct PaneEntry {
     pub preview: bool,
     /// The user marked it as working on.
     pub marked: bool,
+    /// Paused by the user and not running.
+    pub paused: bool,
 }
 
 /// What keeps an Active entry's place in the list: its leaf, or (outside Gantry) its session.
@@ -737,8 +741,14 @@ pub fn status_tone(status: Option<&SessionStatus>, unseen: Unseen) -> Tone {
 
 /// Tone of a leaf's title-bar chip or pane header: Closed while its host is not connected, else from its status
 /// (`None` = no status to color it by).
-pub fn leaf_tone(status: Option<&SessionStatus>, unseen: Unseen, offline: bool) -> Option<Tone> {
-    if offline { Some(Tone::Closed) } else { status.map(|status| status_tone(Some(status), unseen)) }
+pub fn leaf_tone(status: Option<&SessionStatus>, unseen: Unseen, offline: bool, paused: bool) -> Option<Tone> {
+    if paused {
+        Some(Tone::Paused)
+    } else if offline {
+        Some(Tone::Closed)
+    } else {
+        status.map(|status| status_tone(Some(status), unseen))
+    }
 }
 
 /// The tone a project's dot shows: the most urgent of `tones` (needs input, then done, working, unread), `None`
@@ -749,7 +759,7 @@ pub fn most_urgent(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
         Tone::Done => Some(3),
         Tone::Working => Some(2),
         Tone::Unread => Some(1),
-        Tone::Idle | Tone::Elsewhere | Tone::Closed => None,
+        Tone::Idle | Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
     };
     tones
         .into_iter()
@@ -1106,6 +1116,7 @@ fn entry_row(entry: &Entry<'_>, input: &ActiveInput<'_>) -> Row {
         EntryKind::Session { session, leaf } => {
             let age = age(input.now_ms, session.last_active_ms);
             let (tone, note) = match (session.state, leaf) {
+                (_, Some(pane)) if pane.paused => (Tone::Paused, "Paused".to_string()),
                 (SessionState::Closed, Some(pane)) if pane.ended => (Tone::Closed, "Exited · tab open".to_string()),
                 (_, Some(pane)) if pane.offline => (Tone::Closed, "Not connected".to_string()),
                 (SessionState::Closed, _) => (Tone::Idle, "Starting".to_string()),
@@ -1123,6 +1134,7 @@ fn entry_row(entry: &Entry<'_>, input: &ActiveInput<'_>) -> Row {
         }
         EntryKind::Pane(pane) => {
             let (tone, note) = match (pane.claude, pane.ended) {
+                _ if pane.paused => (Tone::Paused, "Paused"),
                 (_, false) if pane.offline => (Tone::Closed, "Not connected"),
                 (true, true) => (Tone::Closed, "Exited · tab open"),
                 (true, false) => (Tone::Idle, "Idle"),
@@ -1144,6 +1156,7 @@ pub fn tone_word(tone: Tone) -> &'static str {
         Tone::Idle => "Idle",
         Tone::Elsewhere => "Elsewhere",
         Tone::Closed => "Closed",
+        Tone::Paused => "Paused",
     }
 }
 
@@ -1381,6 +1394,7 @@ mod tests {
             project: None,
             preview: false,
             marked: false,
+            paused: false,
         }
     }
 
@@ -1516,9 +1530,35 @@ mod tests {
             })
             .collect();
         assert_eq!(tones, vec![(Tone::Closed, "Not connected"), (Tone::Closed, "Not connected")]);
-        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, true), Some(Tone::Closed));
-        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, false), Some(Tone::Working));
-        assert_eq!(leaf_tone(None, Unseen::No, false), None);
+        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, true, false), Some(Tone::Closed));
+        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, false, false), Some(Tone::Working));
+        assert_eq!(leaf_tone(None, Unseen::No, false, false), None);
+    }
+
+    #[test]
+    fn paused_wins_over_offline() {
+        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, true, true), Some(Tone::Paused));
+        assert_eq!(leaf_tone(None, Unseen::No, false, true), Some(Tone::Paused));
+        assert_eq!(tone_word(Tone::Paused), "Paused");
+        assert_eq!(most_urgent([Tone::Paused]), None);
+    }
+
+    #[test]
+    fn a_paused_pane_row_reads_paused() {
+        let paused = PaneEntry { ended: true, paused: true, offline: true, ..pane(4, "/r/app", Some("new")) };
+        let mut fixture = Fixture::of(Vec::new(), vec![paused]);
+        let rows = fixture.rows();
+        let RowKind::Pane { tone, note, .. } = &rows[1].kind else { panic!("{rows:?}") };
+        assert_eq!((*tone, note.as_str()), (Tone::Paused, "Paused"));
+    }
+
+    #[test]
+    fn a_paused_session_row_reads_paused() {
+        let paused = PaneEntry { ended: true, paused: true, ..pane(4, "/r/app", Some("gone")) };
+        let mut fixture = Fixture::of(vec![closed("gone", "/r/app", NOW - HOUR_MS)], vec![paused]);
+        let rows = fixture.rows();
+        let RowKind::Session { tone, note, leaf, .. } = &rows[1].kind else { panic!("{rows:?}") };
+        assert_eq!((*tone, note.as_str(), *leaf), (Tone::Paused, "Paused", Some(4)));
     }
 
     #[test]

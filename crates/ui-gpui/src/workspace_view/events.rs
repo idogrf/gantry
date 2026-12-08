@@ -50,7 +50,8 @@ impl WorkspaceView {
                 }
                 ClientEvent::Exited { pane, code } => {
                     if let Some(leaf) = self.workspace.pane_exited(&PaneKey::new(host.clone(), *pane)) {
-                        self.slots[&leaf].view.update(cx, |view, cx| view.exited(Some(*code), cx));
+                        let paused = self.workspace.is_paused(leaf);
+                        self.slots[&leaf].view.update(cx, |view, cx| view.ended(Some(*code), paused, cx));
                         self.save(cx);
                         match self.renames.remove(&leaf) {
                             Some(RenameStage::Stopping(name)) => self.restart_named(leaf, name, window, cx),
@@ -309,6 +310,10 @@ impl WorkspaceView {
     /// Raise `alert` on the channels the settings allow for its pane (badge, notification, sound).
     fn raise(&mut self, alert: Alert, window: &mut Window, cx: &mut Context<Self>) {
         let Some(leaf) = self.workspace.leaf_for_pane(&alert.pane) else { return };
+        // The user paused it: its Claude may report Idle while it stops, which is no result to announce.
+        if self.workspace.leaves[&leaf].paused {
+            return;
+        }
         let settings = cx.global::<SettingsStore>().settings().clone();
         let visible = self.workspace.is_visible(leaf);
         let channels = alert_channels(

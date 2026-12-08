@@ -25,6 +25,8 @@ pub(crate) enum Lead {
     Arrow,
     /// A pin (marked unread by hand).
     Pin,
+    /// Two bars (paused by the user).
+    Pause,
 }
 
 /// The lead mark of `tone`.
@@ -33,6 +35,7 @@ pub(crate) fn lead(tone: Tone) -> Lead {
         Tone::Closed => Lead::Ring,
         Tone::Elsewhere => Lead::Arrow,
         Tone::Unread => Lead::Pin,
+        Tone::Paused => Lead::Pause,
         _ => Lead::None,
     }
 }
@@ -223,6 +226,7 @@ mod tests {
         assert_eq!(lead(Tone::Closed), Lead::Ring);
         assert_eq!(lead(Tone::Elsewhere), Lead::Arrow);
         assert_eq!(lead(Tone::Unread), Lead::Pin);
+        assert_eq!(lead(Tone::Paused), Lead::Pause);
     }
 
     #[test]

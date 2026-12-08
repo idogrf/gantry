@@ -429,6 +429,9 @@ pub struct Leaf {
     /// Marked as working on by the user (a double-click on its sidebar row); stays until unmarked or closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marked: bool,
+    /// Paused by the user: its Claude was stopped on purpose and is not started again until the user resumes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// The Gantry project the user put the pane in (its display name); `None` = the pane's folder project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -505,6 +508,7 @@ impl Leaf {
             color: None,
             unread: false,
             marked: false,
+            paused: false,
             project: None,
             preview: None,
         }
@@ -912,6 +916,23 @@ impl Workspace {
     /// Whether the user marked the pane as working on.
     pub fn is_marked(&self, leaf: NodeId) -> bool {
         self.leaves.get(&leaf).is_some_and(|leaf| leaf.marked)
+    }
+
+    /// Pause a pane or clear the mark; pausing also drops its unread mark. True when the mark changed.
+    pub fn set_paused(&mut self, leaf: NodeId, paused: bool) -> bool {
+        match self.leaves.get_mut(&leaf) {
+            Some(found) if found.paused != paused => {
+                found.paused = paused;
+                found.unread &= !paused;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the pane is paused and its process is gone (a pane being stopped is still live).
+    pub fn is_paused(&self, leaf: NodeId) -> bool {
+        self.leaves.get(&leaf).is_some_and(|leaf| leaf.paused && leaf.pane.is_none())
     }
 
     /// The panes marked unread by hand.
@@ -1616,8 +1637,10 @@ impl Workspace {
     /// Leaves without a running pane (they show Continue / Restart), tab by tab in screen order.
     pub fn finished_leaves(&self) -> Vec<NodeId> {
         let tabs = self.tabs.iter().flat_map(|tab| tab.root.leaves());
-        tabs.filter(|id| self.leaves.get(id).is_some_and(|leaf| leaf.pane.is_none() && leaf.preview.is_none()))
-            .collect()
+        tabs.filter(|id| {
+            self.leaves.get(id).is_some_and(|leaf| leaf.pane.is_none() && leaf.preview.is_none() && !leaf.paused)
+        })
+        .collect()
     }
 
     /// `leaf`'s process started as `pane` in `cwd`.
@@ -1625,6 +1648,7 @@ impl Workspace {
         if let Some(leaf) = self.leaves.get_mut(&leaf) {
             leaf.pane = Some(pane);
             leaf.launch.cwd = cwd;
+            leaf.paused = false;
         }
     }
 
@@ -2093,7 +2117,11 @@ pub fn restore(
             .leaves
             .iter()
             .filter(|(id, leaf)| {
-                leaf.pane.is_none() && leaf.preview.is_none() && !keep.contains(id) && connected.contains(&leaf.host)
+                leaf.pane.is_none()
+                    && leaf.preview.is_none()
+                    && !leaf.paused
+                    && !keep.contains(id)
+                    && connected.contains(&leaf.host)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -3150,6 +3178,7 @@ mod tests {
             name: None,
             unread: false,
             marked: false,
+            paused: false,
             project: None,
             preview: None,
         }
@@ -3663,6 +3692,69 @@ mod tests {
         let c = ws.new_tab(shell("/c"));
         ws.pane_started(b, 2, "/b".into());
         assert_eq!(ws.finished_leaves(), vec![a, c]);
+    }
+
+    #[test]
+    fn paused_is_written_only_when_true() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        let plain = serde_json::to_string(&ws.leaves[&a]).unwrap();
+        assert!(!plain.contains("paused"), "{plain}");
+        ws.set_paused(a, true);
+        let json = serde_json::to_string(&ws.leaves[&a]).unwrap();
+        assert!(json.contains("\"paused\":true"), "{json}");
+        assert_eq!(serde_json::from_str::<Leaf>(&json).unwrap(), ws.leaves[&a]);
+    }
+
+    #[test]
+    fn a_paused_leaf_is_not_finished_work_to_resume() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        let b = ws.new_tab(shell("/b"));
+        assert!(ws.set_paused(a, true));
+        assert!(!ws.set_paused(a, true), "unchanged");
+        assert_eq!(ws.finished_leaves(), vec![b]);
+    }
+
+    #[test]
+    fn pausing_drops_the_unread_mark() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        ws.set_unread(a, true);
+        ws.set_paused(a, true);
+        assert!(!ws.is_unread(a), "a paused pane has nothing new to read");
+    }
+
+    #[test]
+    fn pane_started_clears_paused() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        ws.set_paused(a, true);
+        assert!(ws.is_paused(a));
+        ws.pane_started(a, 1, "/a".into());
+        assert!(!ws.leaves[&a].paused && !ws.is_paused(a));
+    }
+
+    #[test]
+    fn is_paused_needs_the_pane_gone() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        ws.pane_started(a, 1, "/a".into());
+        ws.set_paused(a, true);
+        assert!(!ws.is_paused(a), "still stopping");
+        ws.pane_exited(&PaneKey::local(1));
+        assert!(ws.is_paused(a));
+    }
+
+    #[test]
+    fn running_only_keeps_paused_leaves() {
+        let mut saved = workspace_on("i1");
+        let a = saved.new_tab(shell("/a"));
+        let b = saved.new_tab(shell("/b"));
+        saved.set_paused(a, true);
+        let restored = restore_local(Some(saved), "i1", &[], &launch(), false, &HashSet::new());
+        assert!(restored.workspace.leaves.contains_key(&a));
+        assert!(!restored.workspace.leaves.contains_key(&b));
     }
 
     #[test]

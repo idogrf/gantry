@@ -303,6 +303,23 @@ impl WorkspaceView {
                     self.renames.insert(leaf, RenameStage::Stopping(name));
                 }
             }
+            DialogAction::Pause { leaf } => {
+                let key = self.workspace.leaves.get(&leaf).and_then(|entry| entry.key());
+                if index == 1
+                    && let Some(key) = key
+                    && self.client(&key.host).is_some()
+                {
+                    // Saved before the stop, so a quit before the exit still finds it paused.
+                    self.workspace.set_paused(leaf, true);
+                    self.save(cx);
+                    if self.unseen.remove(&leaf).is_some() {
+                        self.sync_unseen(cx);
+                    }
+                    if let Some(client) = self.client(&key.host) {
+                        client.kill(key.pane);
+                    }
+                }
+            }
             DialogAction::TakeOver { host, session, target } => {
                 if index == 0
                     && let Some(client) = self.client(&host)

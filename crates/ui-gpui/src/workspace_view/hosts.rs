@@ -488,7 +488,8 @@ impl WorkspaceView {
                 && !self.workspace.is_preview(*leaf)
                 && let Some(slot) = self.slots.get(leaf)
             {
-                slot.view.update(cx, |view, cx| view.exited(None, cx));
+                let paused = self.workspace.is_paused(*leaf);
+                slot.view.update(cx, |view, cx| view.ended(None, paused, cx));
             }
         }
         for leaf in waiting {

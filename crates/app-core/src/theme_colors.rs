@@ -252,8 +252,8 @@ fn default_tone_colors(preset: Preset, tone: Tone) -> ToneColors {
         Tone::Idle => (Some(0x2f3647), 0xd5dae6, t.muted),
         Tone::Elsewhere if light => (None, 0x3a4356, t.muted),
         Tone::Elsewhere => (None, 0xc9d0de, t.muted),
-        Tone::Closed if light => (None, t.muted, 0x8a93a5),
-        Tone::Closed => (None, t.muted, 0x555e70),
+        Tone::Closed | Tone::Paused if light => (None, t.muted, 0x8a93a5),
+        Tone::Closed | Tone::Paused => (None, t.muted, 0x555e70),
     };
     ToneColors { fill, ink, dot }
 }
@@ -277,7 +277,7 @@ pub fn tone_colors(preset: Preset, fills: &StatusFills, tone: Tone) -> ToneColor
         Tone::Done => fills.done,
         Tone::Idle => fills.idle,
         Tone::Unread => fills.unread,
-        Tone::Elsewhere | Tone::Closed => None,
+        Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
     };
     let t = tokens(preset);
     let fallback = || match tone {
@@ -409,6 +409,15 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paused_looks_like_closed() {
+        use super::*;
+        for preset in [Preset::Mist, Preset::MistLight] {
+            let fills = StatusFills::default();
+            assert_eq!(tone_colors(preset, &fills, Tone::Paused), tone_colors(preset, &fills, Tone::Closed));
+        }
+    }
+
     #[test]
     fn mix_blends_each_channel() {
         assert_eq!(mix(0xffffff, 0x000000, 0.5), 0x808080);

@@ -203,6 +203,25 @@ pub fn close_pane(is_claude: bool) -> DialogSpec {
     )
 }
 
+/// Pause the Claude session titled `title`, which stops it; `busy` = Claude is working on a turn or waiting for an
+/// answer. The answer 1 pauses.
+pub fn pause_session(title: &str, busy: bool) -> DialogSpec {
+    let mut spec = spec(
+        format!("Pause \"{title}\"?"),
+        Some("Claude and anything it started will be stopped. Resume it any time from the sidebar.".into()),
+        Layout::Pills,
+        vec![
+            choice("Cancel", None, ChoiceStyle::Cancel, false),
+            choice("Pause session", None, ChoiceStyle::Primary, true),
+        ],
+        0,
+    );
+    if busy {
+        spec.warning = Some("Claude is working right now. Its current turn will be cut off.".into());
+    }
+    spec
+}
+
 /// Rename a running Claude session, which restarts it; `busy` = Claude is working on a turn.
 pub fn rename_session(busy: bool) -> DialogSpec {
     let mut detail = "Claude restarts in this pane and the conversation continues under the new name.".to_string();
@@ -382,6 +401,8 @@ pub enum BarState {
     Failed(String),
     /// The connection to the background service was lost.
     Disconnected,
+    /// The user paused the Claude session: it was stopped on purpose.
+    Paused,
 }
 
 /// The status dot of the pane bar.
@@ -447,6 +468,14 @@ pub fn pane_bar(state: &BarState, is_claude: bool) -> PaneBar {
             tone: BarTone::Error,
             rerun: None,
             close: false,
+        },
+        BarState::Paused => PaneBar {
+            title: "Paused".into(),
+            status: "Turned off to save memory".into(),
+            detail: None,
+            tone: BarTone::Neutral,
+            rerun: Some("Resume conversation".into()),
+            close: true,
         },
     }
 }
@@ -723,6 +752,34 @@ mod tests {
         let b = pane_bar(&BarState::Exited(None), false);
         assert_eq!((b.status.as_str(), b.tone), ("Ended while Gantry was closed", BarTone::Neutral));
         assert_eq!(pane_bar(&BarState::Exited(None), true).title, "Claude session ended");
+    }
+
+    #[test]
+    fn pause_session_copy() {
+        let d = pause_session("Fix CI", false);
+        assert_eq!(d.title, "Pause \"Fix CI\"?");
+        assert_eq!(
+            d.detail.as_deref(),
+            Some("Claude and anything it started will be stopped. Resume it any time from the sidebar.")
+        );
+        assert_eq!(d.warning, None);
+        assert_eq!(labels(&d), ["Cancel", "Pause session"]);
+        assert_eq!(styles(&d), [ChoiceStyle::Cancel, ChoiceStyle::Primary]);
+        assert_eq!((focus(&d), d.escape, d.layout), (1, 0, Layout::Pills), "Enter pauses, Esc cancels");
+        assert_eq!(
+            pause_session("Fix CI", true).warning.as_deref(),
+            Some("Claude is working right now. Its current turn will be cut off.")
+        );
+    }
+
+    #[test]
+    fn paused_pane_bar() {
+        let b = pane_bar(&BarState::Paused, true);
+        assert_eq!((b.title.as_str(), b.status.as_str()), ("Paused", "Turned off to save memory"));
+        assert_eq!(
+            (b.tone, b.rerun.as_deref(), b.close, b.detail),
+            (BarTone::Neutral, Some("Resume conversation"), true, None)
+        );
     }
 
     #[test]

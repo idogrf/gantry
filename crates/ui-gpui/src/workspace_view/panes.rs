@@ -479,6 +479,7 @@ impl WorkspaceView {
                     project: leaf.project.clone(),
                     preview: leaf.preview.is_some(),
                     marked: leaf.marked,
+                    paused: self.workspace.is_paused(*id),
                 }
             })
             .collect();

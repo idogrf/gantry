@@ -32,7 +32,10 @@ use gpui::{
 use protocol::host::{HostId, split_project_key};
 use protocol::message::SessionInfo;
 
-use crate::assets::{CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, EYE_ICON, FILE_ICON, FOLDER_ICON, LAYERS_ICON};
+use crate::assets::{
+    CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, EYE_ICON, FILE_ICON, FOLDER_ICON, LAYERS_ICON, PAUSE_ICON,
+    PLAY_ICON,
+};
 use crate::context_menu::{self, OpenMenu};
 use crate::field;
 use crate::git_scrollbar::Extent;
@@ -1550,15 +1553,82 @@ impl SidebarView {
     }
 
     /// The close button of row `index`, in the slot of its right-most mark. It replaces `badge` while the row is
-    /// hovered; a row without a badge opens a slot of its own then. Rows that cannot be closed keep `badge`.
+    /// hovered; a row without a badge opens a slot of its own then. Rows that cannot be closed keep `badge`. A row
+    /// with a `menus::hover_action` (pause / resume) opens a slot for that button left of the close button. A slot
+    /// that opens on hover changes the layout, which GPUI's group hover only does for an element with an id.
     fn close_slot(
         &self,
         index: usize,
         badge: Option<gpui::Div>,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let Some(action) = menus::middle_click(&self.rows[index]) else { return badge };
+    ) -> Option<AnyElement> {
+        // Without a badge the close button's slot cancels the row's gap while it is shut; inside the wrapper below
+        // that has no gap to cancel, so the wrapper does it instead.
+        let shut = badge.is_none();
+        let close = self.close_button(index, badge, theme, cx);
+        let Some(action) = menus::hover_action(&self.rows[index]) else { return close };
+        let close = close.map(IntoElement::into_any_element);
+        let (icon, color, tip) = match action {
+            MenuAction::Pause(_) => {
+                let ink = row_tone(&self.rows[index]).map_or(theme.tokens.text, |tone| theme.tone(tone).ink);
+                (PAUSE_ICON, ink, "Pause session")
+            }
+            _ => (PLAY_ICON, theme.tokens.accent, "Resume session"),
+        };
+        let group = format!("row-{index}");
+        let button = div()
+            .id(("hover-action", index))
+            .flex_none()
+            .size(theme.ui(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba((color << 8) | 0x24)))
+            .child(svg().path(icon).size(theme.ui(12.)).text_color(rgba((color << 8) | 0xc7)))
+            .tooltip(hover_card::tooltip(HoverCard { title: tip.into(), ..HoverCard::default() }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                    cx.emit(SidebarEvent::Menu(action.clone()));
+                    cx.stop_propagation();
+                }),
+            );
+        let (open, gap, row_gap) = (theme.ui(20.), theme.ui(4.), theme.ui(8.));
+        Some(
+            div()
+                .id(("hover-wrapper", index))
+                .flex_none()
+                .flex()
+                .items_center()
+                .when(shut, |wrapper| wrapper.ml(-row_gap).group_hover(group.clone(), |style| style.ml(px(0.))))
+                .child(
+                    div()
+                        .id(("hover-slot", index))
+                        .flex_none()
+                        .w(px(0.))
+                        .overflow_hidden()
+                        .group_hover(group, move |style| style.w(open).mr(gap))
+                        .child(button),
+                )
+                .children(close)
+                .into_any_element(),
+        )
+    }
+
+    /// The close button of row `index` (see `close_slot`).
+    fn close_button(
+        &self,
+        index: usize,
+        badge: Option<gpui::Div>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(action) = menus::middle_click(&self.rows[index]) else {
+            return badge.map(IntoElement::into_any_element);
+        };
         let group = format!("row-{index}");
         let danger = theme.tokens.danger;
         let button = div()
@@ -1580,8 +1650,11 @@ impl SidebarView {
                 }),
             );
         Some(match badge {
-            Some(badge) => {
-                div().relative().flex_none().child(badge.group_hover(group.clone(), |style| style.opacity(0.))).child(
+            Some(badge) => div()
+                .relative()
+                .flex_none()
+                .child(badge.group_hover(group.clone(), |style| style.opacity(0.)))
+                .child(
                     button
                         .absolute()
                         .top(px(-2.))
@@ -1589,16 +1662,18 @@ impl SidebarView {
                         .opacity(0.)
                         .group_hover(group, |style| style.opacity(1.)),
                 )
-            }
+                .into_any_element(),
             None => {
                 let (gap, open) = (theme.ui(8.), theme.ui(20.));
                 div()
+                    .id(("close-slot", index))
                     .flex_none()
                     .w(px(0.))
                     .ml(-gap)
                     .overflow_hidden()
                     .group_hover(group, move |style| style.w(open).ml(px(0.)))
                     .child(button)
+                    .into_any_element()
             }
         })
     }
@@ -1686,6 +1761,8 @@ impl SidebarView {
             marked_border(theme.marked_border, colors.as_ref().map(|(tone, c)| (*tone, c)), theme.tokens.accent)
         });
         // The visible part of a row: a rounded pill; the selection ring is drawn outside it.
+        // A paused row has a dashed outline, so it reads as kept on purpose rather than ended.
+        let paused = row_tone(row) == Some(Tone::Paused);
         let pill = |fill: Option<u32>| {
             div()
                 .size_full()
@@ -1707,6 +1784,7 @@ impl SidebarView {
                     None => pill.hover(|style| style.bg(rgb(theme.tokens.raised))),
                 })
                 .children(mark.into_iter().flat_map(marked_rings))
+                .when(paused, |pill| pill.border_1().border_dashed().border_color(rgb(theme.tone(Tone::Paused).dot)))
         };
         // The row's project color, as a side line inside the pill's left edge.
         let line = row.project.as_ref().and_then(|root| theme.project(root));
@@ -1918,7 +1996,7 @@ impl SidebarView {
                 let colors = theme.tone(*tone);
                 let counts = self.file_counts.get(&(session.host.clone(), session.id.clone())).copied();
                 let file_chip = counts.zip(*leaf).and_then(|(counts, leaf)| {
-                    chip_shown(counts, *tone == Tone::Closed, self.file_badge).then_some(leaf)
+                    chip_shown(counts, matches!(tone, Tone::Closed | Tone::Paused), self.file_badge).then_some(leaf)
                 });
                 let files = counts.filter(|counts| counts.total > 0).map(files_line);
                 let badge = dir_badge_for(
@@ -2312,6 +2390,14 @@ impl Render for DraggedProject {
 }
 
 /// Small rounded counters in the tones of a project's live sessions.
+/// The tone of a session or pane row.
+fn row_tone(row: &Row) -> Option<Tone> {
+    match &row.kind {
+        RowKind::Session { tone, .. } | RowKind::Pane { tone, .. } => Some(*tone),
+        _ => None,
+    }
+}
+
 /// The mark before a row's title: a ring for Closed, `↗` for Elsewhere, a pin for Unread, none for the other filled
 /// tones.
 fn lead_mark(tone: Tone, colors: &ToneColors, theme: &Theme) -> Option<gpui::Div> {
@@ -2322,6 +2408,9 @@ fn lead_mark(tone: Tone, colors: &ToneColors, theme: &Theme) -> Option<gpui::Div
             Some(div().flex_none().size(theme.ui(8.)).rounded_full().border_1().border_color(rgb(colors.dot)))
         }
         Lead::Arrow => Some(div().flex_none().w(theme.ui(10.)).text_color(rgb(colors.dot)).child("↗")),
+        Lead::Pause => {
+            Some(div().flex_none().child(svg().path(PAUSE_ICON).size(theme.ui(10.)).text_color(rgb(colors.dot))))
+        }
     }
 }
 

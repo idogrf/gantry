@@ -130,6 +130,8 @@ pub enum PaneState {
     Failed(String),
     /// The daemon connection is gone.
     Disconnected,
+    /// The user paused it: its process was stopped on purpose.
+    Paused,
 }
 
 impl From<&PaneState> for Option<BarState> {
@@ -139,6 +141,7 @@ impl From<&PaneState> for Option<BarState> {
             PaneState::Exited(code) => Some(BarState::Exited(*code)),
             PaneState::Failed(error) => Some(BarState::Failed(error.clone())),
             PaneState::Disconnected => Some(BarState::Disconnected),
+            PaneState::Paused => Some(BarState::Paused),
         }
     }
 }
@@ -158,7 +161,7 @@ fn input_fate(state: &PaneState) -> InputFate {
     match state {
         PaneState::Live => InputFate::Send,
         PaneState::Starting => InputFate::Hold,
-        PaneState::Exited(_) | PaneState::Failed(_) | PaneState::Disconnected => InputFate::Drop,
+        PaneState::Exited(_) | PaneState::Failed(_) | PaneState::Disconnected | PaneState::Paused => InputFate::Drop,
     }
 }
 
@@ -389,6 +392,14 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The process ended; `paused` = the user paused it, which shows the Paused bar instead of the exit.
+    pub fn ended(&mut self, code: Option<u32>, paused: bool, cx: &mut Context<Self>) {
+        self.exited(code, cx);
+        if paused {
+            self.state = PaneState::Paused;
+        }
+    }
+
     /// The process could not be started.
     pub fn failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.state = PaneState::Failed(error);
@@ -422,7 +433,7 @@ impl TerminalView {
 
     /// Whether the process ended (or could not start): the pane shows its bar (Resume / Restart and Close pane).
     pub fn has_ended(&self) -> bool {
-        matches!(self.state, PaneState::Exited(_) | PaneState::Failed(_))
+        matches!(self.state, PaneState::Exited(_) | PaneState::Failed(_) | PaneState::Paused)
     }
 
     /// Program title, else `program · dir`.
@@ -501,7 +512,7 @@ impl TerminalView {
 
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if input_fate(&self.state) == InputFate::Drop {
-            if matches!(self.state, PaneState::Exited(_) | PaneState::Failed(_)) {
+            if self.has_ended() {
                 let keystroke = &event.keystroke;
                 if keystroke.key == "enter" {
                     cx.emit(PaneEvent::Rerun);
@@ -1410,6 +1421,11 @@ mod tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
 
+    #[test]
+    fn a_paused_pane_shows_the_paused_bar() {
+        assert_eq!(Option::<BarState>::from(&PaneState::Paused), Some(BarState::Paused));
+    }
+
     fn action_for(keystroke: Keystroke) -> Option<&'static str> {
         crate::workspace_view::all_bindings(&Default::default(), app_core::shortcuts::Platform::Linux)
             .into_iter()
@@ -1468,7 +1484,9 @@ mod tests {
 
     #[test]
     fn held_input_is_dropped_when_the_pane_fails() {
-        for state in [PaneState::Exited(Some(1)), PaneState::Failed("x".into()), PaneState::Disconnected] {
+        for state in
+            [PaneState::Exited(Some(1)), PaneState::Failed("x".into()), PaneState::Disconnected, PaneState::Paused]
+        {
             assert_eq!(input_fate(&state), InputFate::Drop);
         }
     }
@@ -1496,7 +1514,7 @@ mod tests {
     #[test]
     fn mouse_reports_only_reach_a_live_process() {
         assert!(mouse_reaches_program(&PaneState::Live));
-        for state in [PaneState::Starting, PaneState::Exited(None), PaneState::Disconnected] {
+        for state in [PaneState::Starting, PaneState::Exited(None), PaneState::Disconnected, PaneState::Paused] {
             assert!(!mouse_reaches_program(&state), "{state:?}");
         }
     }

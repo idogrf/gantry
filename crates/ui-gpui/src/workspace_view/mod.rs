@@ -139,6 +139,8 @@ pub(super) enum DialogAction {
     RenameInput { leaf: NodeId },
     /// Rename the Claude session of `leaf` to `name`: 0 stops the pane and restarts it with `--name`.
     RenameSession { leaf: NodeId, name: String },
+    /// Pause the Claude pane `leaf`: 1 marks it paused and stops its process.
+    Pause { leaf: NodeId },
     /// A notice: nothing to do with the answer.
     Ack,
 }
@@ -835,7 +837,8 @@ impl WorkspaceView {
                 && !this.workspace.is_preview(*leaf)
                 && !restored.spawn.contains(leaf)
             {
-                slot.view.update(cx, |view, cx| view.exited(None, cx));
+                let paused = this.workspace.is_paused(*leaf);
+                slot.view.update(cx, |view, cx| view.ended(None, paused, cx));
             }
         }
         // The session list decides how each one resumes, so they wait for it.

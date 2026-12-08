@@ -10,7 +10,7 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Pause a session** - Hover a Claude session in the sidebar and press pause to turn it off and free its memory. It stays in the sidebar and in its tab, marked Paused, and does not start again when Gantry restarts; press play or Resume conversation to continue it.
 
 ### Fixed
-- **Close button on sidebar rows** - The × now shows when you hover a row without a config folder badge (with a single Claude config folder, it never appeared).
+- **Close button on sidebar rows** - The × now shows when you hover a row without a config folder badge (with a single Claude config folder, it never appeared). It and the pause button open right after the title, so the icons, file chip and config folder badge on a row no longer move when you point at it, and the badge stays visible.
 
 ## [0.16.0] - 2026-11-29
 

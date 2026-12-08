@@ -1552,130 +1552,73 @@ impl SidebarView {
         parts
     }
 
-    /// The close button of row `index`, in the slot of its right-most mark. It replaces `badge` while the row is
-    /// hovered; a row without a badge opens a slot of its own then. Rows that cannot be closed keep `badge`. A row
-    /// with a `menus::hover_action` (pause / resume) opens a slot for that button left of the close button. A slot
-    /// that opens on hover changes the layout, which GPUI's group hover only does for an element with an id.
-    fn close_slot(
-        &self,
-        index: usize,
-        badge: Option<gpui::Div>,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        // Without a badge the close button's slot cancels the row's gap while it is shut; inside the wrapper below
-        // that has no gap to cancel, so the wrapper does it instead.
-        let shut = badge.is_none();
-        let close = self.close_button(index, badge, theme, cx);
-        let Some(action) = menus::hover_action(&self.rows[index]) else { return close };
-        let close = close.map(IntoElement::into_any_element);
-        let (icon, color, tip) = match action {
-            MenuAction::Pause(_) => {
-                let ink = row_tone(&self.rows[index]).map_or(theme.tokens.text, |tone| theme.tone(tone).ink);
-                (PAUSE_ICON, ink, "Pause session")
-            }
-            _ => (PLAY_ICON, theme.tokens.accent, "Resume session"),
+    /// The buttons row `index` shows while hovered, right after its title: the `menus::hover_action` button (pause /
+    /// resume), then the close button. Each opens a slot of its own, taking the room from the title, so the marks
+    /// after them (icons, file chip, config dir badge) never move. None when the row has neither. A slot that opens on
+    /// hover changes the layout, which GPUI's group hover only does for an element with an id.
+    fn hover_buttons(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let button = |id: &'static str, action: MenuAction, icon: &'static str, size: f32, color: u32| {
+            div()
+                .id((id, index))
+                .flex_none()
+                .size(theme.ui(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgba((color << 8) | 0x24)))
+                .child(svg().path(icon).size(theme.ui(size)).text_color(rgba((color << 8) | 0xc7)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                        cx.emit(SidebarEvent::Menu(action.clone()));
+                        cx.stop_propagation();
+                    }),
+                )
         };
+        let row = &self.rows[index];
+        let action = match menus::hover_action(row) {
+            Some(action @ MenuAction::Pause(_)) => {
+                let ink = row_tone(row).map_or(theme.tokens.text, |tone| theme.tone(tone).ink);
+                Some(button("hover-action", action, PAUSE_ICON, 12., ink).tooltip(tip("Pause session")))
+            }
+            Some(action) => {
+                Some(button("hover-action", action, PLAY_ICON, 12., theme.tokens.accent).tooltip(tip("Resume session")))
+            }
+            None => None,
+        };
+        let close =
+            menus::middle_click(row).map(|action| button("close-row", action, CLOSE_ICON, 14., theme.tokens.danger));
+        if action.is_none() && close.is_none() {
+            return None;
+        }
         let group = format!("row-{index}");
-        let button = div()
-            .id(("hover-action", index))
-            .flex_none()
-            .size(theme.ui(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba((color << 8) | 0x24)))
-            .child(svg().path(icon).size(theme.ui(12.)).text_color(rgba((color << 8) | 0xc7)))
-            .tooltip(hover_card::tooltip(HoverCard { title: tip.into(), ..HoverCard::default() }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                    cx.emit(SidebarEvent::Menu(action.clone()));
-                    cx.stop_propagation();
-                }),
-            );
         let (open, gap, row_gap) = (theme.ui(20.), theme.ui(4.), theme.ui(8.));
+        let both = action.is_some() && close.is_some();
+        let slot = |id: &'static str, button: Stateful<gpui::Div>, spaced: bool| {
+            let group = group.clone();
+            div()
+                .id((id, index))
+                .flex_none()
+                .w(px(0.))
+                .overflow_hidden()
+                .group_hover(group, move |style| if spaced { style.w(open).mr(gap) } else { style.w(open) })
+                .child(button)
+        };
         Some(
             div()
-                .id(("hover-wrapper", index))
+                .id(("hover-buttons", index))
                 .flex_none()
                 .flex()
                 .items_center()
-                .when(shut, |wrapper| wrapper.ml(-row_gap).group_hover(group.clone(), |style| style.ml(px(0.))))
-                .child(
-                    div()
-                        .id(("hover-slot", index))
-                        .flex_none()
-                        .w(px(0.))
-                        .overflow_hidden()
-                        .group_hover(group, move |style| style.w(open).mr(gap))
-                        .child(button),
-                )
-                .children(close)
+                // Shut, the buttons take no room and cancel the row's gap before them.
+                .ml(-row_gap)
+                .group_hover(group.clone(), |style| style.ml(px(0.)))
+                .children(action.map(|button| slot("hover-slot", button, both)))
+                .children(close.map(|button| slot("close-slot", button, false)))
                 .into_any_element(),
         )
-    }
-
-    /// The close button of row `index` (see `close_slot`).
-    fn close_button(
-        &self,
-        index: usize,
-        badge: Option<gpui::Div>,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let Some(action) = menus::middle_click(&self.rows[index]) else {
-            return badge.map(IntoElement::into_any_element);
-        };
-        let group = format!("row-{index}");
-        let danger = theme.tokens.danger;
-        let button = div()
-            .id(("close-row", index))
-            .flex_none()
-            .size(theme.ui(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba((danger << 8) | 0x24)))
-            .child(svg().path(CLOSE_ICON).size(theme.ui(14.)).text_color(rgba((danger << 8) | 0xc7)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                    cx.emit(SidebarEvent::Menu(action.clone()));
-                    cx.stop_propagation();
-                }),
-            );
-        Some(match badge {
-            Some(badge) => div()
-                .relative()
-                .flex_none()
-                .child(badge.group_hover(group.clone(), |style| style.opacity(0.)))
-                .child(
-                    button
-                        .absolute()
-                        .top(px(-2.))
-                        .left(px(-2.))
-                        .opacity(0.)
-                        .group_hover(group, |style| style.opacity(1.)),
-                )
-                .into_any_element(),
-            None => {
-                let (gap, open) = (theme.ui(8.), theme.ui(20.));
-                div()
-                    .id(("close-slot", index))
-                    .flex_none()
-                    .w(px(0.))
-                    .ml(-gap)
-                    .overflow_hidden()
-                    .group_hover(group, move |style| style.w(open).ml(px(0.)))
-                    .child(button)
-                    .into_any_element()
-            }
-        })
     }
 
     fn render_row_content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
@@ -2004,8 +1947,9 @@ impl SidebarView {
                     session.claude_dir.as_deref(),
                     &session.host,
                 )
-                .map(|badge| dir_badge(&badge, &theme));
-                let close = self.close_slot(index, badge, &theme, cx).filter(|_| close_slot_shown(amount));
+                .map(|badge| dir_badge(&badge, &theme))
+                .filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
                     title: session_title(session).to_string(),
                     status: Some(note.clone()),
@@ -2042,10 +1986,11 @@ impl SidebarView {
                                             title.font_weight(weight)
                                         }),
                                 )
+                                .children(hover)
                                 .when(container, |line| line.child(container_icon(colors.ink, &theme)))
                                 .when(remote, |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .children(row_chip)
-                                .children(close)
+                                .children(badge)
                                 .children(project()),
                         )
                         .children(bubble)
@@ -2062,7 +2007,7 @@ impl SidebarView {
                 )
             }
             RowKind::Pane { entry, tone, note } if !entry.claude => {
-                let close = self.close_slot(index, None, &theme, cx).filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 base.tooltip(hover_card::tooltip(HoverCard {
                     title: entry.title.clone(),
                     status: Some(note.clone()),
@@ -2096,9 +2041,9 @@ impl SidebarView {
                                     self.rename_field(RenameTarget::Pane(entry.leaf), &theme, cx)
                                         .unwrap_or_else(|| title(entry.title.clone())),
                                 )
+                                .children(hover)
                                 .when(!entry.host.is_local(), |line| line.child(ssh_icon(theme.tokens.muted, &theme)))
-                                .children(project())
-                                .children(close),
+                                .children(project()),
                         )
                         .when(amount > 0.0, |pill| {
                             let glyph = if entry.preview {
@@ -2124,7 +2069,7 @@ impl SidebarView {
             }
             RowKind::Pane { entry, tone, note } => {
                 let colors = theme.tone(*tone);
-                let close = self.close_slot(index, None, &theme, cx).filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
                     title: "New session".into(),
                     status: Some(note.clone()),
@@ -2144,9 +2089,9 @@ impl SidebarView {
                             line_content(faded)
                                 .children(lead_mark(*tone, &colors, &theme))
                                 .child(title("New session".into()))
+                                .children(hover)
                                 .when(!entry.host.is_local(), |line| line.child(ssh_icon(colors.ink, &theme)))
-                                .children(project())
-                                .children(close),
+                                .children(project()),
                         )
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph("N".into_any_element(), amount, &theme)).child(corner_marks(
@@ -2161,7 +2106,7 @@ impl SidebarView {
                 )
             }
             RowKind::Tab { title: tab_title, panes, index: tab, first, .. } => {
-                let close = self.close_slot(index, None, &theme, cx).filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 base.on_drag(
                     DraggedTab { first: *first, title: tab_title.clone() },
                     |dragged: &DraggedTab, _offset, _window, cx: &mut App| cx.new(|_| dragged.clone()),
@@ -2188,7 +2133,7 @@ impl SidebarView {
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
                                 .child(aside(format!("{panes} panes"), theme.tokens.muted))
-                                .children(close),
+                                .children(hover),
                         )
                         .when(amount > 0.0, |pill| {
                             // The pane count in a badge that fills with the accent as the column closes.
@@ -2951,7 +2896,12 @@ fn title_weight(marked: bool, tone: Tone) -> Option<FontWeight> {
     if marked { Some(FontWeight::BOLD) } else { (tone == Tone::NeedsInput).then_some(FontWeight::SEMIBOLD) }
 }
 
-/// Whether a row has its close button (and config badge) at this compact `amount`: not on a compact tile, where
+/// A one-line hover card naming a button.
+fn tip(title: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    hover_card::tooltip(HoverCard { title: title.into(), ..HoverCard::default() })
+}
+
+/// Whether a row has its hover buttons (and config badge) at this compact `amount`: not on a compact tile, where
 /// they are invisible and must not take clicks.
 fn close_slot_shown(amount: f32) -> bool {
     amount <= 0.5

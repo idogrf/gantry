@@ -425,6 +425,8 @@ pub struct Settings {
     pub status_fills: StatusFills,
     /// Color of the ring around the selected sidebar row (`None` = the theme's accent).
     pub selection: Option<u32>,
+    /// Color of the border on rows marked as working on (`None` = automatic, from each row's status color).
+    pub marked_border: Option<u32>,
     /// Terminal font.
     pub terminal_font: TerminalFont,
     /// Interface font size in points.
@@ -501,6 +503,7 @@ impl Default for Settings {
             theme: ThemeChoice::Mist,
             status_fills: StatusFills::default(),
             selection: None,
+            marked_border: None,
             terminal_font: TerminalFont { family: None, size: 14.0, line_height: 1.2 },
             ui_font_size: 14.0,
             alerts: AlertSettings {
@@ -943,6 +946,7 @@ impl Reader {
         };
 
         let selection = self.color(raw, "", "selection");
+        let marked_border = self.color(raw, "", "markedBorder");
 
         let font = self.object(raw, "", "terminalFont");
         let family = match font.get("family") {
@@ -1070,6 +1074,7 @@ impl Reader {
             theme,
             status_fills,
             selection,
+            marked_border,
             terminal_font,
             ui_font_size,
             alerts,
@@ -1120,6 +1125,11 @@ fn leaves(settings: &Settings) -> Vec<(Vec<&'static str>, Value, bool)> {
         &["selection"],
         settings.selection.map_or(Value::Null, |color| hex(color).into()),
         settings.selection.is_some(),
+    );
+    add(
+        &["markedBorder"],
+        settings.marked_border.map_or(Value::Null, |color| hex(color).into()),
+        settings.marked_border.is_some(),
     );
     let font = &settings.terminal_font;
     add(&["terminalFont", "family"], font.family.clone().map_or(Value::Null, Value::from), font.family.is_some());
@@ -1479,6 +1489,37 @@ mod tests {
         assert_eq!(s.status_fills, StatusFills::default());
         assert_eq!(s.selection, None);
         assert!(!s.alerts.when_visible && !s.alerts.only_when_unfocused && s.alerts.play_sounds);
+    }
+
+    #[test]
+    fn marked_border_defaults_to_automatic() {
+        assert_eq!(Settings::default().marked_border, None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save(&path, &Settings::default(), &Map::new()).unwrap();
+        assert!(read_json(&path).get("markedBorder").is_none());
+    }
+
+    #[test]
+    fn marked_border_reads_and_writes_a_color() {
+        let loaded = parse(r##"{"markedBorder": "#e5b65c"}"##);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.settings.unwrap().marked_border, Some(0xe5b65c));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings { marked_border: Some(0xff7eb6), ..Settings::default() };
+        save(&path, &settings, &Map::new()).unwrap();
+        assert_eq!(read_json(&path), serde_json::json!({"markedBorder": "#ff7eb6"}));
+        assert_eq!(load(&path).settings.unwrap().marked_border, Some(0xff7eb6));
+    }
+
+    #[test]
+    fn a_bad_marked_border_is_a_problem() {
+        for text in [r#"{"markedBorder": "amber"}"#, r#"{"markedBorder": 3}"#] {
+            let loaded = parse(text);
+            assert_eq!(loaded.settings.unwrap().marked_border, None);
+            assert_eq!(loaded.problems.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), vec!["markedBorder"]);
+        }
     }
 
     #[test]

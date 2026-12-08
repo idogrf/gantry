@@ -426,6 +426,9 @@ pub struct Leaf {
     /// Marked unread by hand: it keeps the mark, even in view, until Claude's status changes or the user marks it read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    /// Marked as working on by the user (a double-click on its sidebar row); stays until unmarked or closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked: bool,
     /// The Gantry project the user put the pane in (its display name); `None` = the pane's folder project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -501,6 +504,7 @@ impl Leaf {
             name: None,
             color: None,
             unread: false,
+            marked: false,
             project: None,
             preview: None,
         }
@@ -892,6 +896,22 @@ impl Workspace {
     /// Whether the user marked the pane unread by hand.
     pub fn is_unread(&self, leaf: NodeId) -> bool {
         self.leaves.get(&leaf).is_some_and(|leaf| leaf.unread)
+    }
+
+    /// Mark a pane as working on, or clear the mark. True when the mark changed.
+    pub fn set_marked(&mut self, leaf: NodeId, marked: bool) -> bool {
+        match self.leaves.get_mut(&leaf) {
+            Some(found) if found.marked != marked => {
+                found.marked = marked;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the user marked the pane as working on.
+    pub fn is_marked(&self, leaf: NodeId) -> bool {
+        self.leaves.get(&leaf).is_some_and(|leaf| leaf.marked)
     }
 
     /// The panes marked unread by hand.
@@ -3032,6 +3052,44 @@ mod tests {
     }
 
     #[test]
+    fn a_working_mark_is_saved_with_the_leaf_and_absent_when_cleared() {
+        let mut ws = Workspace::default();
+        let leaf = ws.new_tab(PaneLaunch::claude("/repo".into()));
+        assert!(!ws.set_marked(leaf, false));
+        assert!(ws.set_marked(leaf, true));
+        assert!(!ws.set_marked(leaf, true));
+        assert!(!ws.set_marked(leaf + 100, true));
+        let text = serde_json::to_string(&ws).unwrap();
+        assert!(text.contains(r#""marked":true"#));
+        let loaded: Workspace = serde_json::from_str(&text).unwrap();
+        assert!(loaded.is_marked(leaf));
+        assert!(ws.set_marked(leaf, false));
+        assert!(!serde_json::to_string(&ws).unwrap().contains("marked"));
+    }
+
+    #[test]
+    fn a_marked_pane_keeps_its_mark_through_a_session_change() {
+        let mut ws = Workspace::default();
+        let leaf = ws.new_tab(PaneLaunch::claude("/r".into()));
+        ws.pane_started(leaf, 5, "/r".into());
+        ws.set_marked(leaf, true);
+        assert!(ws.session_seen(&PaneKey::local(5), "after-clear"));
+        assert!(ws.is_marked(leaf));
+    }
+
+    #[test]
+    fn closing_a_marked_pane_drops_the_mark() {
+        let mut ws = Workspace::default();
+        let keep = ws.new_tab(shell("/r"));
+        let leaf = ws.split(Axis::Vertical, PaneLaunch::claude("/r".into())).unwrap();
+        ws.set_marked(leaf, true);
+        ws.close(leaf);
+        assert!(!ws.is_marked(leaf));
+        assert!(ws.leaves.values().all(|found| !found.marked));
+        assert!(!ws.is_marked(keep));
+    }
+
+    #[test]
     fn a_leaf_saved_without_the_mark_loads_as_read() {
         let leaf: Leaf =
             serde_json::from_str(r#"{"pane":null,"launch":{"program":"claude","args":[],"cwd":"/r"}}"#).unwrap();
@@ -3091,6 +3149,7 @@ mod tests {
             session: session.map(Into::into),
             name: None,
             unread: false,
+            marked: false,
             project: None,
             preview: None,
         }

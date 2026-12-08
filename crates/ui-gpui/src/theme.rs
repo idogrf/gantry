@@ -30,6 +30,8 @@ pub(crate) struct Theme {
     pub fills: StatusFills,
     /// The `selection` setting.
     pub selection: Option<u32>,
+    /// The `markedBorder` setting (`None` = automatic).
+    pub marked_border: Option<u32>,
     /// `uiFontSize / 14`.
     pub ui_scale: f32,
     /// The `projectColors` setting.
@@ -416,6 +418,7 @@ mod tests {
             tokens: tokens(preset),
             fills: StatusFills::default(),
             selection: None,
+            marked_border: None,
             ui_scale: 1.0,
             project_colors: ProjectColors::default(),
         }

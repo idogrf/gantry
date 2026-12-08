@@ -5,6 +5,9 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- **Mark what you're working on** - Double-click a session's row in the sidebar (or use Mark as working on in its right-click menu) to give it a bold title and a border in its status color; double-click again to remove it. The mark stays after a restart. Settings > Appearance > Interface can give the border one color of your own.
+
 ## [0.16.0] - 2026-11-29
 
 ### Added

@@ -57,6 +57,10 @@ pub enum MenuAction {
     MarkUnread(NodeId),
     /// Remove a pane's unread mark (its tab and row go back to the session's own color).
     MarkRead(NodeId),
+    /// Mark a pane as working on (bold title and a border on its sidebar row).
+    MarkWorkingOn(NodeId),
+    /// Remove a pane's working-on mark.
+    UnmarkWorkingOn(NodeId),
     /// Rename a shell pane.
     RenamePane(NodeId),
     /// Rename a tab.
@@ -167,6 +171,8 @@ pub enum ColorTarget {
     Project(PathBuf),
     /// A status fill in Settings, by its tone.
     Status(Tone),
+    /// The working-on border in Settings.
+    MarkedBorder,
 }
 
 /// One pickable menu entry.
@@ -216,6 +222,8 @@ pub struct MenuContext {
     pub project_color: Option<Option<Tint>>,
     /// The pane the menu is for and its own color: `None` = no "Tab color" menu.
     pub pane_color: Option<(NodeId, Option<Tint>)>,
+    /// The pane a sidebar row can mark as working on and whether it is marked: `None` = no such entry.
+    pub working_on: Option<(NodeId, bool)>,
 }
 
 impl MenuContext {
@@ -239,6 +247,7 @@ impl MenuContext {
                 .enabled
                 .then(|| settings.project_colors.folders.get(folder).copied()),
             pane_color: None,
+            working_on: None,
         }
     }
 }
@@ -471,6 +480,16 @@ pub fn middle_click(row: &Row) -> Option<MenuAction> {
     }
 }
 
+/// "Mark as working on", or "Unmark" for a marked pane; only where the context names a markable pane.
+fn working_on_item(context: &MenuContext) -> Option<MenuItem> {
+    let (leaf, marked) = context.working_on?;
+    Some(if marked {
+        entry("Unmark", MenuAction::UnmarkWorkingOn(leaf))
+    } else {
+        entry("Mark as working on", MenuAction::MarkWorkingOn(leaf))
+    })
+}
+
 /// "Mark as read" for an unread pane, "Mark as unread" for an idle one.
 fn read_mark_item(leaf: NodeId, unread: bool) -> MenuItem {
     if unread {
@@ -529,6 +548,7 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
             ) {
                 items.push(entry("Open preview", MenuAction::OpenPreview(*leaf)));
             }
+            items.extend(working_on_item(context));
             items.extend(pane_color_menu(context));
             items.push(entry("Copy session id", MenuAction::Copy(session.id.clone())));
             items.extend(folder_items(&session.cwd, vscode, &session.host));
@@ -543,6 +563,7 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
             }
         }
         RowKind::Pane { entry: pane, .. } if pane.preview => {
+            items.extend(working_on_item(context));
             items.extend(pane_color_menu(context));
             items.extend(remove_from_project_item(row, pane.leaf));
             items.push(MenuItem::Separator);
@@ -555,6 +576,7 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
                 (true, false) if pane.offline => {}
                 _ => items.push(entry("Rename…", MenuAction::RenamePane(pane.leaf))),
             }
+            items.extend(working_on_item(context));
             items.extend(pane_color_menu(context));
             items.push(MenuItem::Separator);
             if let Some(id) = &pane.session {
@@ -704,7 +726,7 @@ mod tests {
             .enumerate()
             .map(|(n, name)| (name.to_string(), n == 0, remembered == Some(n)))
             .collect();
-        MenuContext { dirs, project_color: None, pane_color: None }
+        MenuContext { dirs, project_color: None, pane_color: None, working_on: None }
     }
 
     fn submenu_labels(items: &[MenuItem]) -> Vec<String> {
@@ -752,6 +774,7 @@ mod tests {
             color: None,
             project: None,
             preview: false,
+            marked: false,
         };
         Row::new(RowKind::Pane { entry, tone: if ended { Tone::Closed } else { Tone::Idle }, note: String::new() })
     }
@@ -1229,7 +1252,12 @@ mod tests {
     #[test]
     fn the_dir_submenu_needs_two_dirs_and_a_host_folder() {
         let live = session_row(SessionState::Managed { pane: 1 }, Tone::Idle, Some(4));
-        let one = MenuContext { dirs: vec![("Default".into(), true, false)], project_color: None, pane_color: None };
+        let one = MenuContext {
+            dirs: vec![("Default".into(), true, false)],
+            project_color: None,
+            pane_color: None,
+            working_on: None,
+        };
         assert!(submenu_labels(&project_menu(Path::new("/r/app"), None, &one)).is_empty());
         let items = project_menu(Path::new("/r/app"), None, &two_dirs(None));
         assert_eq!(labels(&items)[..3], ["New Claude here", "New Claude here with ▸", "New terminal here"]);
@@ -1313,6 +1341,39 @@ mod tests {
             MenuItem::Submenu { label, items } if label == "Tab color" => Some(items.as_slice()),
             _ => None,
         })
+    }
+
+    fn action_of<'a>(items: &'a [MenuItem], label: &str) -> Option<&'a MenuAction> {
+        items.iter().find_map(|item| match item {
+            MenuItem::Entry(entry) if entry.label == label => Some(&entry.action),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_markable_row_offers_mark_as_working_on() {
+        let off = MenuContext { working_on: Some((7, false)), ..MenuContext::default() };
+        let on = MenuContext { working_on: Some((7, true)), ..MenuContext::default() };
+        let managed = SessionState::Managed { pane: 1 };
+        for row in [pane_row(false, false), pane_row(true, true), session_row(managed, Tone::Working, Some(7))] {
+            let items = row_menu(&row, ALONE, &off).unwrap();
+            assert_eq!(action_of(&items, "Mark as working on"), Some(&MenuAction::MarkWorkingOn(7)));
+            assert_eq!(action_of(&items, "Unmark"), None);
+            let items = row_menu(&row, ALONE, &on).unwrap();
+            assert_eq!(action_of(&items, "Unmark"), Some(&MenuAction::UnmarkWorkingOn(7)));
+            assert_eq!(action_of(&items, "Mark as working on"), None);
+        }
+    }
+
+    #[test]
+    fn rows_without_a_pane_offer_no_working_on_entry() {
+        let none = MenuContext::default();
+        let external = session_row(SessionState::External { pid: Some(3) }, Tone::Elsewhere, None);
+        for row in [pane_row(false, false), external] {
+            let items = row_menu(&row, ALONE, &none).unwrap_or_default();
+            assert_eq!(action_of(&items, "Mark as working on"), None);
+            assert_eq!(action_of(&items, "Unmark"), None);
+        }
     }
 
     #[test]

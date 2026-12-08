@@ -1245,6 +1245,7 @@ mod tests {
             tokens: tokens(Preset::Mist),
             fills: StatusFills::default(),
             selection: None,
+            marked_border: None,
             ui_scale: 1.0,
             project_colors: ProjectColors::default(),
         }

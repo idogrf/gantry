@@ -61,6 +61,8 @@ pub struct PaneEntry {
     pub project: Option<String>,
     /// A preview pane: it follows a Claude pane and runs nothing.
     pub preview: bool,
+    /// The user marked it as working on.
+    pub marked: bool,
 }
 
 /// What keeps an Active entry's place in the list: its leaf, or (outside Gantry) its session.
@@ -1378,6 +1380,7 @@ mod tests {
             color: None,
             project: None,
             preview: false,
+            marked: false,
         }
     }
 

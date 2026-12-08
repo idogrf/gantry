@@ -1554,19 +1554,21 @@ impl SidebarView {
 
     /// The close button of row `index`, in the slot of its right-most mark. It replaces `badge` while the row is
     /// hovered; a row without a badge opens a slot of its own then. Rows that cannot be closed keep `badge`. A row
-    /// with a `menus::hover_action` (pause / resume) opens a slot for that button left of the close button.
+    /// with a `menus::hover_action` (pause / resume) opens a slot for that button left of the close button. A slot
+    /// that opens on hover changes the layout, which GPUI's group hover only does for an element with an id.
     fn close_slot(
         &self,
         index: usize,
         badge: Option<gpui::Div>,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    ) -> Option<AnyElement> {
         // Without a badge the close button's slot cancels the row's gap while it is shut; inside the wrapper below
         // that has no gap to cancel, so the wrapper does it instead.
         let shut = badge.is_none();
         let close = self.close_button(index, badge, theme, cx);
         let Some(action) = menus::hover_action(&self.rows[index]) else { return close };
+        let close = close.map(IntoElement::into_any_element);
         let (icon, color, tip) = match action {
             MenuAction::Pause(_) => {
                 let ink = row_tone(&self.rows[index]).map_or(theme.tokens.text, |tone| theme.tone(tone).ink);
@@ -1597,19 +1599,22 @@ impl SidebarView {
         let (open, gap, row_gap) = (theme.ui(20.), theme.ui(4.), theme.ui(8.));
         Some(
             div()
+                .id(("hover-wrapper", index))
                 .flex_none()
                 .flex()
                 .items_center()
                 .when(shut, |wrapper| wrapper.ml(-row_gap).group_hover(group.clone(), |style| style.ml(px(0.))))
                 .child(
                     div()
+                        .id(("hover-slot", index))
                         .flex_none()
                         .w(px(0.))
                         .overflow_hidden()
                         .group_hover(group, move |style| style.w(open).mr(gap))
                         .child(button),
                 )
-                .children(close),
+                .children(close)
+                .into_any_element(),
         )
     }
 
@@ -1620,8 +1625,10 @@ impl SidebarView {
         badge: Option<gpui::Div>,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let Some(action) = menus::middle_click(&self.rows[index]) else { return badge };
+    ) -> Option<AnyElement> {
+        let Some(action) = menus::middle_click(&self.rows[index]) else {
+            return badge.map(IntoElement::into_any_element);
+        };
         let group = format!("row-{index}");
         let danger = theme.tokens.danger;
         let button = div()
@@ -1643,8 +1650,11 @@ impl SidebarView {
                 }),
             );
         Some(match badge {
-            Some(badge) => {
-                div().relative().flex_none().child(badge.group_hover(group.clone(), |style| style.opacity(0.))).child(
+            Some(badge) => div()
+                .relative()
+                .flex_none()
+                .child(badge.group_hover(group.clone(), |style| style.opacity(0.)))
+                .child(
                     button
                         .absolute()
                         .top(px(-2.))
@@ -1652,16 +1662,18 @@ impl SidebarView {
                         .opacity(0.)
                         .group_hover(group, |style| style.opacity(1.)),
                 )
-            }
+                .into_any_element(),
             None => {
                 let (gap, open) = (theme.ui(8.), theme.ui(20.));
                 div()
+                    .id(("close-slot", index))
                     .flex_none()
                     .w(px(0.))
                     .ml(-gap)
                     .overflow_hidden()
                     .group_hover(group, move |style| style.w(open).ml(px(0.)))
                     .child(button)
+                    .into_any_element()
             }
         })
     }

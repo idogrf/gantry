@@ -752,6 +752,7 @@ mod tests {
             color: None,
             project: None,
             preview: false,
+            marked: false,
         };
         Row::new(RowKind::Pane { entry, tone: if ended { Tone::Closed } else { Tone::Idle }, note: String::new() })
     }

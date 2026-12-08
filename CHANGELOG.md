@@ -7,6 +7,7 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 - **Mark what you're working on** - Double-click a session's row in the sidebar (or use Mark as working on in its right-click menu) to give it a bold title and a border in its status color; double-click again to remove it. The mark stays after a restart. Settings > Appearance > Interface can give the border one color of your own.
+- **Pause a session** - Hover a Claude session in the sidebar and press pause to turn it off and free its memory. It stays in the sidebar and in its tab, marked Paused, and does not start again when Gantry restarts; press play or Resume conversation to continue it.
 
 ## [0.16.0] - 2026-11-29
 

@@ -50,7 +50,8 @@ impl WorkspaceView {
                 }
                 ClientEvent::Exited { pane, code } => {
                     if let Some(leaf) = self.workspace.pane_exited(&PaneKey::new(host.clone(), *pane)) {
-                        self.slots[&leaf].view.update(cx, |view, cx| view.exited(Some(*code), cx));
+                        let paused = self.workspace.is_paused(leaf);
+                        self.slots[&leaf].view.update(cx, |view, cx| view.ended(Some(*code), paused, cx));
                         self.save(cx);
                         match self.renames.remove(&leaf) {
                             Some(RenameStage::Stopping(name)) => self.restart_named(leaf, name, window, cx),

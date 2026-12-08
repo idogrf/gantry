@@ -415,6 +415,7 @@ impl WorkspaceView {
                 let title = if status.is_some() { without_claude_glyph(&title).to_string() } else { title };
                 let unseen = self.unseen_of(leaf);
                 let offline = self.leaf_offline(leaf);
+                let paused = self.workspace.is_paused(leaf);
                 let container = self.workspace.leaves.get(&leaf).is_some_and(|entry| entry.launch.container.is_some());
                 let host = self.workspace.leaves.get(&leaf).and_then(|leaf| leaf.host.remote_name().map(String::from));
                 let dir = self.leaf_dir_badge(leaf, cx);
@@ -502,6 +503,7 @@ impl WorkspaceView {
                                                 status,
                                                 unseen,
                                                 offline,
+                                                paused,
                                                 animate,
                                                 container,
                                                 host,
@@ -624,6 +626,7 @@ fn pane_header(
     status: Option<SessionStatus>,
     unseen: Unseen,
     offline: bool,
+    paused: bool,
     animate: bool,
     container: bool,
     host: Option<String>,
@@ -635,7 +638,7 @@ fn pane_header(
     git_chip: Option<gpui::Stateful<Div>>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let tone = leaf_tone(status.as_ref(), unseen, offline);
+    let tone = leaf_tone(status.as_ref(), unseen, offline, paused);
     let colors = tone.map(|tone| theme.tone(tone));
     let pin = (!offline && status_tone(status.as_ref(), unseen) == Tone::Unread)
         .then(|| pin_icon(colors.map_or(theme.tokens.text, |colors| colors.dot), theme));

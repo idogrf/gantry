@@ -430,7 +430,7 @@ impl WorkspaceView {
         let dir = self.leaf_dir_badge(leaf, cx);
         let cwd = self.leaf_cwd(leaf, cx);
         let offline = self.leaf_offline(leaf);
-        let tone = leaf_tone(status.as_ref(), unseen, offline);
+        let tone = leaf_tone(status.as_ref(), unseen, offline, self.workspace.is_paused(leaf));
         let colors = tone.map(|tone| theme.tone(tone));
         let pin = (!offline && status_tone(status.as_ref(), unseen) == Tone::Unread)
             .then(|| pin_icon(colors.map_or(theme.tokens.text, |colors| colors.dot), &theme));

@@ -141,6 +141,7 @@ impl WorkspaceView {
                 self.start_rename(RenameTarget::Tab(index), name, window, cx);
             }
             MenuAction::ClosePane(leaf) => self.confirm_close(vec![leaf], window, cx),
+            MenuAction::Pause(leaf) => self.confirm_pause(leaf, window, cx),
             MenuAction::OpenPreview(leaf) => self.open_preview_for(leaf, window, cx),
             MenuAction::ActivateSentFile { leaf, id } => self.activate_file(leaf, &id, window, cx),
             MenuAction::ReopenSentFile { leaf, id } => self.reopen_file(leaf, &id, window, cx),
@@ -393,6 +394,17 @@ impl WorkspaceView {
         let busy = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()) == Some(&SessionStatus::Busy);
         let action = DialogAction::RenameSession { leaf, name: name.to_string() };
         self.open_dialog(dialogs::rename_session(busy), action, window, cx);
+    }
+
+    /// Ask before pausing `leaf`'s Claude session, which stops it and keeps the pane.
+    fn confirm_pause(&mut self, leaf: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.read(cx);
+        let title = sidebar.leaf_title(leaf).unwrap_or_default();
+        let busy = matches!(
+            self.workspace.leaf_status(leaf, sidebar.sessions()),
+            Some(SessionStatus::Busy | SessionStatus::NeedsInput { .. })
+        );
+        self.open_dialog(dialogs::pause_session(&title, busy), DialogAction::Pause { leaf }, window, cx);
     }
 
     /// Start the inline rename on the sidebar, showing the sidebar first if it is hidden.

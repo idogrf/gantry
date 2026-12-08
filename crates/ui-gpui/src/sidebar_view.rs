@@ -22,7 +22,7 @@ use app_core::sidebar_compact::tile_letter;
 use app_core::sidebar_order::SidebarOrder;
 use app_core::split_tree::NodeId;
 use app_core::text_field::TextField;
-use app_core::theme_colors::ToneColors;
+use app_core::theme_colors::{ToneColors, marked_border};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, EventEmitter, FocusHandle, Focusable, FontWeight,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy, Stateful, Task,
@@ -922,6 +922,17 @@ impl SidebarView {
         self.scroll.scroll_to_item(next, ScrollStrategy::Center);
     }
 
+    /// The pane a row can mark as working on and whether it is marked: a pane's own row or a Gantry session's row;
+    /// `None` for headings, sessions running outside Gantry and the other rows.
+    fn marked_leaf(&self, row: &Row) -> Option<(NodeId, bool)> {
+        let leaf = match &row.kind {
+            RowKind::Session { leaf: Some(leaf), .. } => *leaf,
+            RowKind::Pane { entry, .. } => entry.leaf,
+            _ => return None,
+        };
+        self.panes.iter().find(|pane| pane.leaf == leaf).map(|pane| (pane.leaf, pane.marked))
+    }
+
     fn activate(&mut self, index: usize, split: bool, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index) else { return };
         self.selected = Some(row.key());
@@ -1061,6 +1072,7 @@ impl SidebarView {
         context.pane_color = menu_leaf
             .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
             .map(|pane| (pane.leaf, pane.color));
+        context.working_on = self.marked_leaf(row);
         let alone = |leaf: NodeId| self.panes.iter().find(|pane| pane.leaf == leaf).is_none_or(|pane| pane.alone);
         let items = match &row.kind {
             RowKind::Project { path, label, .. } => {
@@ -1618,6 +1630,14 @@ impl SidebarView {
                 // clicked, by identity, or on nothing if it is gone.
                 if let Some(index) = session_tree::find(&this.rows, &key) {
                     this.activate(index, event.modifiers().secondary(), cx);
+                    // A double-click toggles the pane's working-on mark.
+                    if event.click_count() == 2
+                        && let Some((leaf, marked)) = this.marked_leaf(&this.rows[index])
+                    {
+                        let action =
+                            if marked { MenuAction::UnmarkWorkingOn(leaf) } else { MenuAction::MarkWorkingOn(leaf) };
+                        cx.emit(SidebarEvent::Menu(action));
+                    }
                 }
             }))
             // A middle click closes the pane or tab the row stands for (press and release on the same row).
@@ -1654,6 +1674,16 @@ impl SidebarView {
                     }
                 }),
             );
+        // A row marked as working on: its border color (from its status colors; a shell row has none).
+        let marked = self.marked_leaf(row).is_some_and(|(_, marked)| marked);
+        let mark = marked.then(|| {
+            let colors = match &row.kind {
+                RowKind::Session { tone, .. } => Some(theme.tone(*tone)),
+                RowKind::Pane { entry, tone, .. } if entry.claude => Some(theme.tone(*tone)),
+                _ => None,
+            };
+            marked_border(theme.marked_border, colors.as_ref(), theme.tokens.accent)
+        });
         // The visible part of a row: a rounded pill; the selection ring is drawn outside it.
         let pill = |fill: Option<u32>| {
             div()
@@ -1675,6 +1705,7 @@ impl SidebarView {
                     Some(fill) => pill.bg(rgb(fill)),
                     None => pill.hover(|style| style.bg(rgb(theme.tokens.raised))),
                 })
+                .children(mark.into_iter().flat_map(marked_rings))
         };
         // The row's project color, as a side line inside the pill's left edge.
         let line = row.project.as_ref().and_then(|root| theme.project(root));
@@ -1701,7 +1732,14 @@ impl SidebarView {
         let line_content =
             |faded: f32| div().flex_1().min_w_0().flex().flex_row().items_center().gap_2().opacity(faded);
         let label_rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
-        let title = |text: String| div().flex_1().min_w_0().truncate().child(bidi_label(&text, label_rtl));
+        let title = |text: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(marked, |title| title.font_weight(FontWeight::BOLD))
+                .child(bidi_label(&text, label_rtl))
+        };
         let aside =
             |text: String, ink: u32| div().flex_none().text_xs().text_color(rgba((ink << 8) | 0xcc)).child(text);
         let guide = row.in_tab.then(|| {
@@ -2834,6 +2872,23 @@ fn lerp(from: f32, to: f32, amount: f32) -> f32 {
 }
 
 /// `color` (`0xRRGGBB`) at `opacity` (0..1) as `rgba` bits.
+/// The working-on border inside a marked row's pill: a 2.5 px edge in `color` and, inside it, a 1.5 px glow of the same
+/// color at a quarter strength.
+fn marked_rings(color: u32) -> [gpui::Div; 2] {
+    let ring = |inset: f32, width: f32, color: u32| {
+        div()
+            .absolute()
+            .top(px(inset))
+            .bottom(px(inset))
+            .left(px(inset))
+            .right(px(inset))
+            .rounded(px(RADIUS - inset))
+            .border(px(width))
+            .border_color(rgba(color))
+    };
+    [ring(0., 2.5, with_opacity(color, 1.)), ring(2.5, 1.5, with_opacity(color, 0.25))]
+}
+
 fn with_opacity(color: u32, opacity: f32) -> u32 {
     (color << 8) | (opacity.clamp(0., 1.) * 255.).round() as u32
 }

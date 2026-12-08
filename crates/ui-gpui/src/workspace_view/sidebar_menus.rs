@@ -114,6 +114,12 @@ impl WorkspaceView {
                 self.sync_unseen(cx);
                 cx.notify();
             }
+            MenuAction::MarkWorkingOn(leaf) | MenuAction::UnmarkWorkingOn(leaf) => {
+                if self.workspace.set_marked(leaf, matches!(action, MenuAction::MarkWorkingOn(_))) {
+                    self.save(cx);
+                    self.sync_panes(cx);
+                }
+            }
             MenuAction::MarkRead(leaf) => {
                 self.unseen.remove(&leaf);
                 if self.workspace.set_unread(leaf, false) {

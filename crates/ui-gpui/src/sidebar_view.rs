@@ -221,6 +221,8 @@ pub struct SidebarView {
     /// Sessions with an alert the user has not seen.
     unseen: HashSet<String>,
     marked: HashSet<String>,
+    /// Sessions that run with Chrome (`Workspace.chrome_sessions`).
+    chrome: HashSet<String>,
     /// The Working glow runs: the setting is on and the window is active.
     animate: bool,
     /// Every row with no filter, every project expanded and no details: the order Ctrl+Tab and the title bar use.
@@ -299,6 +301,7 @@ impl SidebarView {
             details: None,
             unseen: HashSet::new(),
             marked: HashSet::new(),
+            chrome: HashSet::new(),
             animate: false,
             all_rows: Vec::new(),
             rows: Vec::new(),
@@ -695,6 +698,14 @@ impl SidebarView {
         }
     }
 
+    /// The sessions that run with Chrome; rebuilds only on change.
+    pub fn set_chrome(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
+        if sessions != self.chrome {
+            self.chrome = sessions;
+            self.rebuild(cx);
+        }
+    }
+
     /// The sent files of each session and whether the badge setting fills the chip; notifies only on change.
     pub fn set_file_counts(
         &mut self,
@@ -1076,6 +1087,9 @@ impl SidebarView {
             .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
             .map(|pane| (pane.leaf, pane.color));
         context.working_on = self.marked_leaf(row);
+        context.chrome = menu_leaf
+            .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
+            .and_then(|pane| pane.session.as_ref().map(|session| (pane.leaf, self.chrome.contains(session))));
         let alone = |leaf: NodeId| self.panes.iter().find(|pane| pane.leaf == leaf).is_none_or(|pane| pane.alone);
         let items = match &row.kind {
             RowKind::Project { path, label, .. } => {

@@ -69,10 +69,8 @@ impl WorkspaceView {
         let cwd_from = cwd_from.filter(|key| key.host == host).map(|key| key.pane);
         self.next_request += 1;
         self.pending.insert(self.next_request, leaf);
-        client.spawn(
-            self.next_request,
-            self.workspace.leaves[&leaf].launch.request(cwd_from, cols, rows, scrollback, preview),
-        );
+        let Some(launch) = self.workspace.spawn_launch(leaf) else { return };
+        client.spawn(self.next_request, launch.request(cwd_from, cols, rows, scrollback, preview));
     }
 
     /// The badge of the Claude config dir `leaf` runs in, when two or more are configured (never on an SSH host).
@@ -330,7 +328,7 @@ impl WorkspaceView {
         self.release_unlisted_previews(cx);
         self.flush_releases(window, cx);
         self.sync_watch(cx);
-        self.renames.remove(&leaf);
+        self.restarts.remove(&leaf);
         if self.unseen.remove(&leaf).is_some() {
             self.sync_unseen(cx);
         }
@@ -502,6 +500,7 @@ impl WorkspaceView {
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_projects(membership.projects, membership.sessions, cx);
             sidebar.set_panes(panes, tabs, cx);
+            sidebar.set_chrome(self.workspace.chrome_sessions.iter().cloned().collect(), cx);
         });
         self.push_launcher_folders(cx);
         self.push_launcher_hosts(cx);

@@ -24,6 +24,7 @@ pub mod menus;
 pub mod mouse;
 pub mod palette;
 pub mod paste;
+pub mod pdf_view;
 pub mod preview;
 pub mod preview_reads;
 pub mod preview_zoom;

@@ -478,11 +478,25 @@ fn step_zoom(zoom: u16, steps: i32) -> u16 {
     (0..steps.unsigned_abs()).fold(zoom, |zoom, _| zoom_step(zoom, steps > 0))
 }
 
-/// The zoom a newly shown tab starts at: the one it had while open, else 100 %. Zooms of tabs no longer open are
-/// forgotten first, so a closed and reopened file starts at 100 % too.
-fn kept_zoom(zooms: &mut HashMap<String, u16>, tabs: &[PreviewTab], active: Option<&str>) -> u16 {
-    zooms.retain(|id, _| tabs.iter().any(|tab| &tab.id == id));
-    active.and_then(|id| zooms.get(id)).copied().unwrap_or(100)
+/// What a PDF tab keeps while another tab is shown: its zoom and its place (`place_at`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeptPdf {
+    /// Zoom in percent.
+    zoom: u16,
+    /// Where it was scrolled to; `None` = the top.
+    place: Option<(Anchor, f32)>,
+}
+
+impl KeptPdf {
+    /// A file shown for the first time: 100 %, at the top.
+    const FRESH: KeptPdf = KeptPdf { zoom: 100, place: None };
+}
+
+/// The zoom and place a newly shown tab starts at: the ones it had while open, else 100 % at the top. Tabs no longer
+/// open are forgotten first, so a closed and reopened file starts over too.
+fn kept_pdf(kept: &mut HashMap<String, KeptPdf>, tabs: &[PreviewTab], active: Option<&str>) -> KeptPdf {
+    kept.retain(|id, _| tabs.iter().any(|tab| &tab.id == id));
+    active.and_then(|id| kept.get(id)).copied().unwrap_or(KeptPdf::FRESH)
 }
 
 /// The full width of a PDF column: the pages plus a gap on each side.
@@ -543,7 +557,7 @@ fn key_scroll(key: &str, top: f32, viewport_h: f32, total: f32) -> Option<f32> {
 
 /// The PDF body's own state: zoom, scroll and what the workspace was last told.
 struct PdfState {
-    /// Zoom in percent (100 = the page fits the width); reset when the active file changes, kept on a reload.
+    /// Zoom in percent (100 = the page fits the width); kept per tab while it is open (`kept_pdf`) and on a reload.
     zoom: u16,
     /// The scrolled column.
     scroll: ScrollHandle,
@@ -561,7 +575,8 @@ struct PdfState {
     layout: Option<PdfLayout>,
     /// The file version `layout` belongs to.
     key: Option<u64>,
-    /// Where to scroll once the next layout is made (a reload of the file), as `place_at` gives it.
+    /// Where to scroll once the next layout is made (a reload of the file, or a tab shown again), as `place_at`
+    /// gives it.
     anchor: Option<(Anchor, f32)>,
     /// What `PdfInView` last reported.
     reported: Option<PdfWant>,
@@ -671,7 +686,7 @@ pub(crate) struct PreviewView {
     /// The PDF body's zoom, scroll and last report.
     pdf: PdfState,
     /// The zoom last set on each open tab's PDF, by tab id (memory only).
-    pdf_zooms: HashMap<String, u16>,
+    pdf_kept: HashMap<String, KeptPdf>,
 }
 
 /// Whether `ch` is zero width and belongs to the character before it: combining marks (accents, Hebrew and Arabic
@@ -810,7 +825,7 @@ impl PreviewView {
             md_width: 0.0,
             images_in_view: Vec::new(),
             pdf: PdfState::new(),
-            pdf_zooms: HashMap::new(),
+            pdf_kept: HashMap::new(),
         }
     }
 
@@ -829,8 +844,15 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
+            // The PDF tab left keeps its zoom and place for when it is shown again.
+            if let (Some(id), Content::Pdf { .. }) = (&self.model.active, &self.model.content) {
+                let place = self.pdf.layout.as_ref().map(|layout| place_at(layout, self.pdf.scroll_pos().1));
+                self.pdf_kept.insert(id.clone(), KeptPdf { zoom: self.pdf.zoom, place });
+            }
             self.pdf = PdfState::new();
-            self.pdf.zoom = kept_zoom(&mut self.pdf_zooms, &model.tabs, model.active.as_deref());
+            let kept = kept_pdf(&mut self.pdf_kept, &model.tabs, model.active.as_deref());
+            self.pdf.zoom = kept.zoom;
+            self.pdf.anchor = kept.place;
         }
         if let Content::Pdf { key, .. } = &model.content {
             // A new version of the same file (a live reload) keeps the place by page and offset in it.
@@ -2491,9 +2513,6 @@ impl PreviewView {
             self.pdf.layout = Some(new);
         }
         self.pdf.zoom = zoom;
-        if let Some(id) = &self.model.active {
-            self.pdf_zooms.insert(id.clone(), zoom);
-        }
         cx.notify();
     }
 
@@ -2798,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn zoom_is_kept_per_open_tab() {
+    fn zoom_and_place_are_kept_per_open_tab() {
         let tab = |id: &str| PreviewTab {
             id: id.into(),
             name: format!("{id}.pdf"),
@@ -2807,16 +2826,18 @@ mod tests {
             unseen: false,
             sent_ms: 1,
         };
-        let mut zooms = HashMap::new();
-        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("a")), 100, "a new file starts at 100 %");
-        zooms.insert("a".to_string(), 250);
-        // A -> B -> A: B starts at 100 %, A gets its zoom back.
-        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("b")), 100);
-        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("a")), 250);
+        let mut kept = HashMap::new();
+        let both = [tab("a"), tab("b")];
+        assert_eq!(kept_pdf(&mut kept, &both, Some("a")), KeptPdf::FRESH, "a new file starts at 100 %, at the top");
+        let left = KeptPdf { zoom: 250, place: Some((Anchor { page: 41, fraction: 0.5 }, 0.0)) };
+        kept.insert("a".to_string(), left);
+        // A -> B -> A: B starts fresh, A gets its zoom and place back.
+        assert_eq!(kept_pdf(&mut kept, &both, Some("b")), KeptPdf::FRESH);
+        assert_eq!(kept_pdf(&mut kept, &both, Some("a")), left);
         // A closed, then reopened: forgotten.
-        assert_eq!(kept_zoom(&mut zooms, &[tab("b")], Some("b")), 100);
-        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("a")), 100);
-        assert!(zooms.is_empty());
+        assert_eq!(kept_pdf(&mut kept, &[tab("b")], Some("b")), KeptPdf::FRESH);
+        assert_eq!(kept_pdf(&mut kept, &both, Some("a")), KeptPdf::FRESH);
+        assert!(kept.is_empty());
     }
 
     #[test]

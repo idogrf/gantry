@@ -13,7 +13,10 @@ use std::io::{self, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use crate::pdf::{Bitmap, LoadError, MAX_PAGE_PIXELS, MAX_PAGE_SIDE, PdfDoc};
+use crate::pdf::{Bitmap, LoadError, MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_PAGES, PdfDoc};
+
+/// The answer to a document with more than [`MAX_PAGES`] pages.
+pub const TOO_MANY_PAGES: &str = "This PDF has too many pages.";
 
 /// The largest frame body accepted, in bytes.
 pub const MAX_FRAME: u32 = 600 * 1024 * 1024;
@@ -241,6 +244,9 @@ pub fn read_reply(r: &mut impl Read) -> io::Result<Option<Reply>> {
         1 => Reply::Hello { version: f.string()?, commit: f.string()? },
         2 => {
             let n = f.u32()? as usize;
+            if n > MAX_PAGES {
+                return Err(bad("more pages than the helper may load"));
+            }
             if f.0.len() != n.checked_mul(8).ok_or_else(|| bad("bad page count"))? {
                 return Err(bad("page count does not match the frame"));
             }
@@ -287,8 +293,13 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             Request::Load(bytes) => match catch_unwind(AssertUnwindSafe(|| PdfDoc::load(bytes))) {
                 Ok(Ok(loaded)) => {
                     let sizes = loaded.page_sizes();
-                    doc = Some(loaded);
-                    Reply::Loaded(sizes)
+                    if sizes.len() > MAX_PAGES {
+                        doc = None;
+                        Reply::LoadFailed(LoadFailure::Broken(TOO_MANY_PAGES.into()))
+                    } else {
+                        doc = Some(loaded);
+                        Reply::Loaded(sizes)
+                    }
                 }
                 Ok(Err(LoadError::Encrypted)) => {
                     doc = None;
@@ -318,13 +329,16 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Cap the helper's address space at 2 GiB (Linux; errors ignored). Other systems: nothing.
+/// Cap the helper's address space at 2 GiB and have it killed when Gantry dies (Linux; errors ignored). Other
+/// systems: nothing.
 pub fn limit_memory() {
     #[cfg(target_os = "linux")]
     {
-        use rustix::process::{Resource, Rlimit, setrlimit};
+        use rustix::process::{Resource, Rlimit, Signal, set_parent_process_death_signal, setrlimit};
         const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
         let _ = setrlimit(Resource::As, Rlimit { current: Some(LIMIT), maximum: Some(LIMIT) });
+        // A helper stuck in a render would otherwise outlive a Gantry that died.
+        let _ = set_parent_process_death_signal(Some(Signal::KILL));
     }
 }
 
@@ -449,6 +463,59 @@ mod tests {
         assert!(read_reply(&mut wide.as_slice()).is_err());
         let ok = page_frame(MAX_PAGE_SIDE, 1, MAX_PAGE_SIDE as usize * 4);
         assert!(matches!(read_reply(&mut ok.as_slice()), Ok(Some(Reply::Page { .. }))));
+    }
+
+    /// A PDF of `n` empty 10x10 pt pages.
+    fn pdf_with_pages(n: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", i + 3)).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")),
+        ];
+        objects.extend((0..n).map(|_| "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string()));
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn too_many_pages_is_broken() {
+        let replies = run(&[Request::Load(Arc::from(pdf_with_pages(MAX_PAGES + 1)))]);
+        assert_eq!(replies[1], Reply::LoadFailed(LoadFailure::Broken(TOO_MANY_PAGES.into())));
+        let replies = run(&[Request::Load(Arc::from(pdf_with_pages(3)))]);
+        assert_eq!(replies[1], Reply::Loaded(vec![(10.0, 10.0); 3]));
+    }
+
+    #[test]
+    fn loaded_reply_over_the_page_cap_is_an_error() {
+        let frame = |n: usize| {
+            let mut body = vec![2u8];
+            body.extend_from_slice(&(n as u32).to_le_bytes());
+            for _ in 0..n {
+                body.extend_from_slice(&1f32.to_le_bytes());
+                body.extend_from_slice(&1f32.to_le_bytes());
+            }
+            let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+            frame.extend(body);
+            frame
+        };
+        let err = read_reply(&mut frame(MAX_PAGES + 1).as_slice()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            matches!(read_reply(&mut frame(MAX_PAGES).as_slice()), Ok(Some(Reply::Loaded(s))) if s.len() == MAX_PAGES)
+        );
     }
 
     #[test]

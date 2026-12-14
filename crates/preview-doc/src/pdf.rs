@@ -10,8 +10,10 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 
 /// The most pixels one rendered page may have.
 pub const MAX_PAGE_PIXELS: u64 = 16_000_000;
-/// The longest side, in pixels, one rendered page may have.
-pub const MAX_PAGE_SIDE: u32 = 16_384;
+/// The longest side, in pixels, one rendered page may have: the largest texture older GPUs take.
+pub const MAX_PAGE_SIDE: u32 = 8_192;
+/// The most pages a PDF may have to be shown.
+pub const MAX_PAGES: usize = 10_000;
 
 /// Why a PDF could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +147,13 @@ mod tests {
     fn clamp_caps_side() {
         let (w, h) = clamp_render_size((10., 100_000.), 100).unwrap();
         assert!(h <= MAX_PAGE_SIDE && w >= 1);
+    }
+
+    #[test]
+    fn clamp_side_is_8192() {
+        assert_eq!(MAX_PAGE_SIDE, 8_192);
+        let (w, h) = clamp_render_size((100., 1.), 10_000).unwrap();
+        assert!((8_191..=MAX_PAGE_SIDE).contains(&w) && h <= 82, "{w} x {h}");
     }
 
     #[test]

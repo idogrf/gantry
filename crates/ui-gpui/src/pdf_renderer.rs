@@ -234,6 +234,21 @@ pub(crate) type Spawner = Box<dyn FnMut(u64, u64, async_channel::Sender<HelperMs
 
 /// The reason shown when a helper died on every try to open a file.
 const CRASHED: &str = "The PDF renderer stopped while opening this file.";
+/// The reason shown when the helper could not be started at all.
+const NOT_STARTED: &str = "Couldn't start the PDF renderer.";
+
+/// Where a file stands, for a view that is built again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FileStatus {
+    /// Starting or loading.
+    Loading,
+    /// Loaded: [`PdfRenderers::sizes`] has the page sizes.
+    Ready,
+    /// The file will not be shown.
+    Failed(LoadFailure),
+    /// The helper is another build: Gantry has to restart.
+    WrongBuild,
+}
 
 /// One file version and its helper.
 struct File {
@@ -246,11 +261,15 @@ struct File {
     wanted: Vec<usize>,
     visible: usize,
     width_px: u32,
+    /// The pages the queue was given: `wanted` with the look-ahead cut to what the cache holds.
+    planned: Vec<usize>,
     sizes: Option<Vec<(f32, f32)>>,
     /// The render request in flight: (id, page, width).
     in_flight: Option<(u64, usize, u32)>,
-    /// The file is given up or the helper is another build: nothing more is started or reported.
-    ended: bool,
+    /// The last start failed (so giving up says the helper never started).
+    spawn_failed: bool,
+    /// `Failed` or `WrongBuild` once the file is given up: nothing more is started or reported.
+    ended: Option<FileStatus>,
 }
 
 impl File {
@@ -275,10 +294,12 @@ fn report_loss(key: u64, file: &mut File, events: &mut Vec<RendererEvent>) {
     {
         events.push(RendererEvent::PageFailed(key, page, width_px));
     }
-    if file.jobs.gave_up() == Some(&GiveUp::Crashed) && !file.ended {
-        file.ended = true;
+    if file.jobs.gave_up() == Some(&GiveUp::Crashed) && file.ended.is_none() {
+        let reason = if file.spawn_failed { NOT_STARTED } else { CRASHED };
+        let failure = LoadFailure::Broken(reason.into());
+        file.ended = Some(FileStatus::Failed(failure.clone()));
         file.kill();
-        events.push(RendererEvent::LoadFailed(key, LoadFailure::Broken(CRASHED.into())));
+        events.push(RendererEvent::LoadFailed(key, failure));
     }
 }
 
@@ -354,9 +375,11 @@ impl PdfRenderers {
             wanted: Vec::new(),
             visible: 0,
             width_px: 0,
+            planned: Vec::new(),
             sizes: None,
             in_flight: None,
-            ended: false,
+            spawn_failed: false,
+            ended: None,
         });
         file.last_shown = now;
         file.visible = visible.min(wanted.len());
@@ -402,7 +425,7 @@ impl PdfRenderers {
                     file.jobs.on_hello_ok();
                 } else {
                     file.kill();
-                    file.ended = true;
+                    file.ended = Some(FileStatus::WrongBuild);
                     events.push(RendererEvent::WrongBuild(key));
                 }
             }
@@ -418,7 +441,7 @@ impl PdfRenderers {
                     LoadFailure::Broken(why) => GiveUp::Broken(why.clone()),
                 });
                 file.kill();
-                file.ended = true;
+                file.ended = Some(FileStatus::Failed(failure.clone()));
                 events.push(RendererEvent::LoadFailed(key, failure));
             }
             Incoming::Page { id, image, bytes } => {
@@ -427,6 +450,9 @@ impl PdfRenderers {
                     let page_key = (key, page, width_px);
                     self.cache.insert(page_key, bytes);
                     self.images.insert(page_key, image.clone());
+                    // Plan again with the real size, then evict only what no plan holds, so an evicted page is
+                    // never asked for again in this pass (two files cannot take each other's pages in turn).
+                    self.plan_all();
                     let protected = self.protected();
                     for dropped in self.cache.evict(&protected) {
                         self.images.remove(&dropped);
@@ -457,7 +483,7 @@ impl PdfRenderers {
     /// Issue what the queue of `key` asks for until it waits.
     fn pump(&mut self, key: u64, now: Instant, events: &mut Vec<RendererEvent>) {
         let Some(file) = self.files.get_mut(&key) else { return };
-        if file.ended {
+        if file.ended.is_some() {
             return;
         }
         let cache = &self.cache;
@@ -467,9 +493,13 @@ impl PdfRenderers {
                     let generation = self.next_generation;
                     self.next_generation += 1;
                     match (self.spawner)(key, generation, self.tx.clone()) {
-                        Ok(io) => file.live = Some((generation, io)),
+                        Ok(io) => {
+                            file.live = Some((generation, io));
+                            file.spawn_failed = false;
+                        }
                         Err(err) => {
                             tracing::warn!("could not start the PDF helper: {err}");
+                            file.spawn_failed = true;
                             file.jobs.on_exit(now);
                             report_loss(key, file, events);
                         }
@@ -492,13 +522,23 @@ impl PdfRenderers {
     }
 
     /// Give the queue of `key` its wanted pages, the look-ahead cut from the far end when the cache cannot hold it
-    /// beside the visible pages of every file.
+    /// beside every other file's planned pages and the old-width images kept for visible pages.
     fn plan(&mut self, key: u64) {
-        let mut keys = self.protected();
+        let mut keys = self.stale_visible();
+        // Other files' planned pages are held: the cached ones by `fits`, the rest by their estimate.
+        let mut extra = 0;
+        for (&other, file) in self.files.iter().filter(|(other, _)| **other != key) {
+            for &page in &file.planned {
+                let page_key = (other, page, file.width_px);
+                if !self.cache.contains(&page_key) {
+                    extra += estimate(file.sizes.as_deref(), page, file.width_px);
+                }
+                keys.push(page_key);
+            }
+        }
         let Some(file) = self.files.get_mut(&key) else { return };
         let width_px = file.width_px;
         let mut pages = Vec::new();
-        let mut extra = 0;
         for (index, &page) in file.wanted.iter().enumerate() {
             let page_key = (key, page, width_px);
             let add = if self.cache.contains(&page_key) { 0 } else { estimate(file.sizes.as_deref(), page, width_px) };
@@ -511,15 +551,55 @@ impl PdfRenderers {
             extra += add;
             pages.push(page);
         }
+        file.planned = pages.clone();
         file.jobs.set_wanted(pages, width_px);
     }
 
-    /// The visible pages of every file: never evicted.
+    /// Plan every file again, in a fixed order.
+    fn plan_all(&mut self) {
+        let mut keys: Vec<u64> = self.files.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            self.plan(key);
+        }
+    }
+
+    /// The images at another width of visible pages whose current width has not arrived yet: kept so a resize or
+    /// zoom never shows a blank page.
+    fn stale_visible(&self) -> Vec<PageKey> {
+        let mut keys = Vec::new();
+        for (&key, file) in &self.files {
+            for &page in &file.wanted[..file.visible] {
+                if !self.images.contains_key(&(key, page, file.width_px)) {
+                    keys.extend(self.images.keys().filter(|k| k.0 == key && k.1 == page).copied());
+                }
+            }
+        }
+        keys
+    }
+
+    /// What eviction may not drop: every file's planned pages and the old-width images of visible pages.
     fn protected(&self) -> Vec<PageKey> {
-        self.files
-            .iter()
-            .flat_map(|(&key, file)| file.wanted[..file.visible].iter().map(move |&page| (key, page, file.width_px)))
-            .collect()
+        let mut keys = self.stale_visible();
+        for (&key, file) in &self.files {
+            keys.extend(file.planned.iter().map(|&page| (key, page, file.width_px)));
+        }
+        keys
+    }
+
+    /// The page sizes of a loaded file.
+    pub(crate) fn sizes(&self, key: u64) -> Option<&[(f32, f32)]> {
+        self.files.get(&key)?.sizes.as_deref()
+    }
+
+    /// Where the file stands; `None` when it is not held (never shown, or ended after being off screen).
+    pub(crate) fn status(&self, key: u64) -> Option<FileStatus> {
+        let file = self.files.get(&key)?;
+        Some(match (&file.ended, &file.sizes) {
+            (Some(ended), _) => ended.clone(),
+            (None, Some(_)) => FileStatus::Ready,
+            (None, None) => FileStatus::Loading,
+        })
     }
 
     /// End the helper of `key` and drop its queue, bytes and bitmaps.
@@ -536,9 +616,13 @@ impl PdfRenderers {
         self.images.get(&(key, page, width_px)).cloned()
     }
 
-    /// Any image of `page`, whatever its width (drawn stretched until the right one arrives).
-    pub(crate) fn any_image(&self, key: u64, page: usize) -> Option<Arc<RenderImage>> {
-        self.images.iter().find(|((k, p, _), _)| *k == key && *p == page).map(|(_, image)| image.clone())
+    /// The image of `page` at the width closest to `width_px` (drawn stretched until the right one arrives).
+    pub(crate) fn any_image(&self, key: u64, page: usize, width_px: u32) -> Option<Arc<RenderImage>> {
+        self.images
+            .iter()
+            .filter(|((k, p, _), _)| *k == key && *p == page)
+            .min_by_key(|((_, _, w), _)| w.abs_diff(width_px))
+            .map(|(_, image)| image.clone())
     }
 
     /// Whether `page` failed at `width_px`.
@@ -553,6 +637,8 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use app_core::pdf_jobs::CACHE_BYTES;
+
     use super::*;
 
     const KEY: u64 = 7;
@@ -561,6 +647,8 @@ mod tests {
     #[derive(Default)]
     struct Log {
         spawned: Vec<u64>,
+        /// Generation -> file key.
+        files: HashMap<u64, u64>,
         sent: Vec<(u64, Request)>,
         killed: Vec<u64>,
     }
@@ -584,8 +672,9 @@ mod tests {
     fn setup() -> (PdfRenderers, Rc<RefCell<Log>>) {
         let log = Rc::new(RefCell::new(Log::default()));
         let spawn_log = log.clone();
-        let renderers = PdfRenderers::with_spawner(Box::new(move |_, generation, _| {
+        let renderers = PdfRenderers::with_spawner(Box::new(move |key, generation, _| {
             spawn_log.borrow_mut().spawned.push(generation);
+            spawn_log.borrow_mut().files.insert(generation, key);
             Ok(Box::new(FakeIo { generation, log: spawn_log.clone() }) as Box<dyn HelperIo>)
         }));
         (renderers, log)
@@ -626,6 +715,8 @@ mod tests {
         let events = renderers.handle(msg(generation, Incoming::Loaded(vec![(612.0, 792.0); 3])), t0);
         assert!(matches!(events.as_slice(), [RendererEvent::Loaded(KEY, sizes)] if sizes.len() == 3));
         assert_eq!(last_render(log), Some((generation, 1, 0)));
+        assert_eq!(renderers.status(KEY), Some(FileStatus::Ready));
+        assert_eq!(renderers.sizes(KEY).map(<[_]>::len), Some(3));
         generation
     }
 
@@ -659,6 +750,7 @@ mod tests {
         let other = Incoming::Hello { version: protocol::build::VERSION.into(), commit: "other".into() };
         let events = renderers.handle(msg(generation, other), t0);
         assert!(matches!(events.as_slice(), [RendererEvent::WrongBuild(KEY)]));
+        assert_eq!(renderers.status(KEY), Some(FileStatus::WrongBuild));
         assert_eq!(log.borrow().killed, vec![generation]);
         assert!(log.borrow().sent.is_empty());
         // Nothing is started again while the file stays on screen.
@@ -675,7 +767,7 @@ mod tests {
         let events = renderers.handle(msg(generation, page(1, 100)), t0);
         assert!(matches!(events.as_slice(), [RendererEvent::Page(KEY, 0, W, _)]));
         assert!(renderers.page_image(KEY, 0, W).is_some());
-        assert!(renderers.any_image(KEY, 0).is_some());
+        assert!(renderers.any_image(KEY, 0, W).is_some());
         let (generation, id, _) = last_render(&log).unwrap();
         renderers.handle(msg(generation, page(id, 100)), t0);
         // Shown again at 10 s: the 30 s count starts there.
@@ -688,7 +780,8 @@ mod tests {
         assert_eq!(log.borrow().killed, vec![generation]);
         assert!(!renderers.active());
         assert!(renderers.page_image(KEY, 0, W).is_none());
-        assert!(renderers.any_image(KEY, 1).is_none());
+        assert!(renderers.any_image(KEY, 1, W).is_none());
+        assert_eq!(renderers.status(KEY), None);
     }
 
     #[test]
@@ -742,7 +835,10 @@ mod tests {
         assert!(renderers.handle(msg(first, Incoming::Exited), t0).is_empty());
         let second = log.borrow().spawned[1];
         let events = renderers.handle(msg(second, Incoming::Exited), t0);
-        assert!(matches!(events.as_slice(), [RendererEvent::LoadFailed(KEY, LoadFailure::Broken(_))]));
+        assert!(
+            matches!(events.as_slice(), [RendererEvent::LoadFailed(KEY, LoadFailure::Broken(why))] if why == CRASHED)
+        );
+        assert_eq!(renderers.status(KEY), Some(FileStatus::Failed(LoadFailure::Broken(CRASHED.into()))));
         assert_eq!(log.borrow().spawned.len(), 2);
     }
 
@@ -764,6 +860,109 @@ mod tests {
             renderers.handle(msg(generation, page(id, big)), t0);
         }
         assert_eq!(rendered, vec![0, 1, 2, 3]);
+    }
+
+    /// Answer every render request sent after `answered` with a page of `bytes`; returns how many were answered.
+    fn answer_renders(renderers: &mut PdfRenderers, log: &Rc<RefCell<Log>>, answered: &mut usize, bytes: u64) -> usize {
+        let pending: Vec<(u64, u64)> = log.borrow().sent[*answered..]
+            .iter()
+            .filter_map(|(generation, request)| match request {
+                Request::Render { id, .. } => Some((*generation, *id)),
+                Request::Load(_) => None,
+            })
+            .collect();
+        *answered = log.borrow().sent.len();
+        for &(generation, id) in &pending {
+            let key = log.borrow().files[&generation];
+            renderers.handle(HelperMsg { key, generation, incoming: page(id, bytes) }, Instant::now());
+        }
+        pending.len()
+    }
+
+    /// Bring every spawned helper to Ready with `pages` pages.
+    fn load_all(renderers: &mut PdfRenderers, log: &Rc<RefCell<Log>>, pages: usize, t0: Instant) {
+        let generations = log.borrow().spawned.clone();
+        for generation in generations {
+            let key = log.borrow().files[&generation];
+            renderers.handle(HelperMsg { key, generation, incoming: hello() }, t0);
+            let sizes = vec![(612.0, 792.0); pages];
+            renderers.handle(HelperMsg { key, generation, incoming: Incoming::Loaded(sizes) }, t0);
+        }
+    }
+
+    #[test]
+    fn two_files_do_not_evict_each_other() {
+        let t0 = Instant::now();
+        let (mut renderers, log) = setup();
+        // 64 MB a page: the two files' visible pages fill the 256 MiB cache, look-ahead does not fit beside them.
+        let width = 4000;
+        let big = MAX_PAGE_PIXELS * 4;
+        let show = |renderers: &mut PdfRenderers| {
+            for key in [1, 2] {
+                renderers.show(key, bytes(), vec![0, 1, 2, 3, 4, 5], 2, width, t0);
+            }
+        };
+        show(&mut renderers);
+        renderers.tick(t0);
+        load_all(&mut renderers, &log, 8, t0);
+        let mut answered = 0;
+        let mut renders = 0;
+        for _ in 0..50 {
+            renders += answer_renders(&mut renderers, &log, &mut answered, big);
+            show(&mut renderers);
+            renderers.tick(t0);
+        }
+        assert_eq!(answered, log.borrow().sent.len(), "still rendering after 50 rounds");
+        assert!(renders <= 6, "{renders} renders");
+        for key in [1, 2] {
+            for page in [0, 1] {
+                assert!(renderers.page_image(key, page, width).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn old_width_image_stays_until_the_new_one_arrives() {
+        let t0 = Instant::now();
+        let (mut renderers, log) = setup();
+        let generation = ready(&mut renderers, &log, t0);
+        renderers.handle(msg(generation, page(1, 100)), t0);
+        renderers.handle(msg(generation, page(2, 100)), t0);
+        let old = renderers.page_image(KEY, 0, W).unwrap();
+        // Zoom: page 0 arrives at the new width, page 1 is still on its way.
+        renderers.show(KEY, bytes(), vec![0, 1], 2, 2 * W, t0);
+        renderers.tick(t0);
+        renderers.handle(msg(generation, page(3, 100)), t0);
+        let new = renderers.page_image(KEY, 0, 2 * W).unwrap();
+        assert!(Arc::ptr_eq(&renderers.any_image(KEY, 0, W + 10).unwrap(), &old));
+        assert!(Arc::ptr_eq(&renderers.any_image(KEY, 0, 2 * W - 10).unwrap(), &new));
+        // Another file fills the cache: page 1's old image stays, page 0's (replaced) goes.
+        renderers.show(2, bytes(), vec![0], 1, W, t0);
+        renderers.tick(t0);
+        let other = *log.borrow().spawned.last().unwrap();
+        renderers.handle(HelperMsg { key: 2, generation: other, incoming: hello() }, t0);
+        renderers.handle(HelperMsg { key: 2, generation: other, incoming: Incoming::Loaded(vec![(612.0, 792.0)]) }, t0);
+        renderers.handle(HelperMsg { key: 2, generation: other, incoming: page(1, CACHE_BYTES) }, t0);
+        assert!(renderers.page_image(KEY, 0, W).is_none());
+        assert!(renderers.page_image(KEY, 1, W).is_some());
+        assert!(renderers.any_image(KEY, 1, 2 * W).is_some());
+        // Page 1 arrives at the new width: the old one may go now.
+        renderers.handle(msg(generation, page(4, 100)), t0);
+        assert!(renderers.page_image(KEY, 1, W).is_none());
+        assert!(renderers.page_image(KEY, 1, 2 * W).is_some());
+    }
+
+    #[test]
+    fn spawn_error_has_its_own_reason() {
+        let t0 = Instant::now();
+        let mut renderers = PdfRenderers::with_spawner(Box::new(|_, _, _| Err(io::Error::other("missing"))));
+        renderers.show(KEY, bytes(), vec![0], 1, W, t0);
+        let events = renderers.tick(t0);
+        assert!(
+            matches!(events.as_slice(), [RendererEvent::LoadFailed(KEY, LoadFailure::Broken(why))] if why == NOT_STARTED)
+        );
+        assert_eq!(renderers.status(KEY), Some(FileStatus::Failed(LoadFailure::Broken(NOT_STARTED.into()))));
+        assert!(renderers.tick(t0).is_empty());
     }
 
     #[test]

@@ -506,6 +506,12 @@ fn place_y(layout: &PdfLayout, (anchor, above): (Anchor, f32)) -> f32 {
     pdf_view::scroll_for(layout, anchor) - above
 }
 
+/// The scroll top that shows `place` (`place_at`) in `layout`, clamped to what it can scroll in a viewport
+/// `viewport_h` high.
+fn place_top(layout: &PdfLayout, place: (Anchor, f32), viewport_h: f32) -> f32 {
+    place_y(layout, place).clamp(0.0, (layout.total_height - viewport_h).max(0.0))
+}
+
 /// The scroll position (x, y) after a zoom from layout `old` to `new` that keeps the document point under `at` (in the
 /// viewport) in place: vertically by page and fraction (`anchor_at`), sideways by the share of the column's width;
 /// clamped to what `new` can scroll in a `viewport`.
@@ -549,6 +555,8 @@ struct PdfState {
     fit: (f32, f32),
     /// The viewport width `layout` was made for; another one after layout draws again.
     viewport_w: f32,
+    /// What `sync_pdf` last built `layout` from: (file version, fit width, zoom, UI scale).
+    built: Option<(u64, f32, u16, f32)>,
     /// The column drawn last (anchors across a reload or a zoom are taken from it).
     layout: Option<PdfLayout>,
     /// The file version `layout` belongs to.
@@ -568,6 +576,7 @@ impl PdfState {
             last_top: 0.0,
             fit: (0.0, 1.0),
             viewport_w: 0.0,
+            built: None,
             layout: None,
             key: None,
             anchor: None,
@@ -2411,19 +2420,29 @@ impl PreviewView {
         self.pdf.reported.as_ref().filter(|_| self.model.active.as_deref() == active)
     }
 
-    /// Lay the PDF column out for the viewport measured last, and scroll to a reload's anchor.
+    /// Lay the PDF column out for the viewport measured last (only when the file version, fit width, zoom or UI scale
+    /// changed), and scroll to a reload's anchor, or keep the page at the top when the fit width or scale changed.
     fn sync_pdf(&mut self, ui_scale: f32) {
-        let Content::Pdf { pages, .. } = &self.model.content else { return };
+        let Content::Pdf { key, pages } = &self.model.content else { return };
         let (width, height) = self.pdf.viewport();
+        self.pdf.viewport_w = width;
         let fit = (width - 2.0 * PAGE_GAP * ui_scale).max(1.0);
+        let built = (*key, fit, self.pdf.zoom, ui_scale);
+        if self.pdf.anchor.is_none() && self.pdf.layout.is_some() && self.pdf.built == Some(built) {
+            return;
+        }
         let layout = pdf_view::layout(pages, fit, self.pdf.zoom, ui_scale);
-        if let Some(anchor) = self.pdf.anchor.take() {
-            let top = place_y(&layout, anchor).clamp(0.0, (layout.total_height - height).max(0.0));
+        // Page heights follow the width, so a resize keeps the place by page, not by pixels.
+        let top = self.pdf.scroll_pos().1;
+        let resized =
+            self.pdf.layout.as_ref().filter(|_| self.pdf.fit != (fit, ui_scale)).map(|old| place_at(old, top));
+        if let Some(place) = self.pdf.anchor.take().or(resized) {
+            let top = place_top(&layout, place, height);
             let x = self.pdf.scroll.offset().x;
             self.pdf.scroll.set_offset(point(x, px(-top)));
         }
         self.pdf.fit = (fit, ui_scale);
-        self.pdf.viewport_w = width;
+        self.pdf.built = Some(built);
         self.pdf.layout = Some(layout);
     }
 
@@ -2833,6 +2852,22 @@ mod tests {
         assert_eq!(zoom_scroll(&new, &old, (0.0, 0.0), (0.0, 0.0), (624.0, 800.0)), (0.0, 0.0));
         let gap = old.slots[1].top - 5.0;
         assert!((place_y(&new, place_at(&old, gap)) - (new.slots[1].top - 5.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn resizing_keeps_the_page_at_the_top() {
+        let pages = [(612.0, 792.0); 120];
+        let old = pdf_view::layout(&pages, 600.0, 100, 1.0);
+        let new = pdf_view::layout(&pages, 720.0, 100, 1.0);
+        let top = old.slots[99].top + old.slots[99].height * 0.4;
+        let after = pdf_view::anchor_at(&new, place_top(&new, place_at(&old, top), 800.0));
+        assert_eq!(after.page, 99);
+        assert!((after.fraction - 0.4).abs() < 1e-3, "{}", after.fraction);
+        // Near the end the place is clamped to what the narrower column can scroll.
+        let end = new.total_height - 800.0;
+        let narrow = pdf_view::layout(&pages, 500.0, 100, 1.0);
+        let clamped = place_top(&narrow, place_at(&new, end), 800.0);
+        assert!((clamped - (narrow.total_height - 800.0)).abs() < 1.0, "{clamped}");
     }
 
     #[test]

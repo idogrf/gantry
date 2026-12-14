@@ -21,7 +21,7 @@ impl WorkspaceView {
         self.save(cx);
     }
 
-    /// Restart the stopped Claude `leaf` in place under `name` (`Leaf::rename_launch`), or wait (`Draining`) while
+    /// Restart the stopped Claude `leaf` in place under `name` (`Leaf::restart_launch`), or wait (`Draining`) while
     /// the Claude of its dev container still runs. Not `rerun_with`: the session list may still show the pane.
     pub(super) fn restart_named(&mut self, leaf: NodeId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.workspace.leaves.get(&leaf) else { return };
@@ -31,7 +31,7 @@ impl WorkspaceView {
             self.renames.insert(leaf, RenameStage::Draining(name));
             return;
         }
-        let launch = entry.rename_launch(known, &name, &self.dirs, self.daemon_dir.as_deref());
+        let launch = entry.restart_launch(known, Some(&name), &self.dirs, self.daemon_dir.as_deref());
         self.start_leaf(leaf, launch, window, cx);
         self.renames.insert(leaf, RenameStage::Started(Instant::now()));
     }

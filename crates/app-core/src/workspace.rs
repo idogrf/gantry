@@ -574,19 +574,23 @@ impl Leaf {
         }
     }
 
-    /// What restarting this stopped Claude leaf under `name` runs: its session resumed when it has a transcript
+    /// What restarting this stopped Claude leaf in place runs: its session resumed when it has a transcript
     /// (`known` has a title; a live session is listed from its pid file before that), else started afresh under the
-    /// same id, with `--name`.
-    pub fn rename_launch(
+    /// same id; with `--name` when `name` is given (a rename).
+    pub fn restart_launch(
         &self,
         known: Option<&SessionInfo>,
-        name: &str,
+        name: Option<&str>,
         dirs: &ClaudeDirs,
         daemon_dir: Option<&Path>,
     ) -> PaneLaunch {
         let resumable = known.is_some_and(|info| !info.title.is_empty());
         let session_dir = known.and_then(|info| info.claude_dir.as_deref());
-        self.rerun_resolved(resumable, session_dir, dirs, daemon_dir).with_name(name)
+        let launch = self.rerun_resolved(resumable, session_dir, dirs, daemon_dir);
+        match name {
+            Some(name) => launch.with_name(name),
+            None => launch,
+        }
     }
 
     /// Whether a rename can restart this leaf now. In a dev container, killing the pane ends `docker exec` before
@@ -3275,12 +3279,22 @@ mod tests {
     }
 
     #[test]
+    fn restart_launch_without_name_has_no_name_flag() {
+        let leaf = claude_leaf(Some("x"));
+        let dirs = ClaudeDirs::from_settings(&Settings::default(), Some(Path::new("/d/.claude")), None);
+        let titled = SessionInfo { title: "T".into(), ..session_info("x", SessionState::Managed { pane: 1 }) };
+        let args = leaf.restart_launch(Some(&titled), None, &dirs, Some(Path::new("/d/.claude"))).args;
+        assert!(!args.iter().any(|arg| arg == "--name"), "{args:?}");
+        assert_eq!(args[args.len() - 2..], ["--resume", "x"]);
+    }
+
+    #[test]
     fn a_rename_resumes_only_a_session_with_a_transcript() {
         let leaf = claude_leaf(Some("x"));
         let dirs = ClaudeDirs::from_settings(&Settings::default(), Some(Path::new("/d/.claude")), None);
         let daemon = Some(Path::new("/d/.claude"));
         let tail = |known: Option<&SessionInfo>| {
-            let args = leaf.rename_launch(known, "N", &dirs, daemon).args;
+            let args = leaf.restart_launch(known, Some("N"), &dirs, daemon).args;
             args[args.len() - 4..].to_vec()
         };
         let untitled = session_info("x", SessionState::Managed { pane: 1 });

@@ -10,6 +10,9 @@ use args::LaunchArgs;
 
 fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().map(String::as_str) == Some("render-pdf") {
+        return render_pdf_main();
+    }
     // ssh runs `$SSH_ASKPASS "<prompt>"`: only an attempt started by Gantry sets the socket, and then this is the helper.
     if std::env::var_os("GANTRY_ASKPASS_SOCKET").is_some() && argv.peek().map(String::as_str) != Some("askpass") {
         return askpass_main(std::iter::once(String::new()).chain(argv));
@@ -32,6 +35,18 @@ fn main() -> ExitCode {
     };
     ui_gpui::run(launch, resume_sessions);
     ExitCode::SUCCESS
+}
+
+/// `gantry render-pdf` (hidden): the PDF helper. Speaks `preview_doc::pdf_wire` on stdin and stdout until stdin ends.
+fn render_pdf_main() -> ExitCode {
+    preview_doc::pdf_wire::limit_memory();
+    match preview_doc::pdf_wire::serve(std::io::stdin().lock(), std::io::BufWriter::new(std::io::stdout().lock())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("gantry render-pdf: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `gantry <prompt>` with `GANTRY_ASKPASS_SOCKET` set (or `gantry askpass <prompt>`): ssh's `SSH_ASKPASS` helper. Asks the GUI that started this attempt and prints the

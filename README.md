@@ -40,9 +40,10 @@ Drag a tab from the sidebar onto a pane to split it, or drag a pane by its heade
 
 ### Preview pane
 
-Claude can show you files. When it sends a document, a screenshot or a chart, it opens in a pane beside its
-session: markdown GitHub style, code with syntax colors, images with zoom. Files reload while you look at them, and
-a chip and a pop-up tell you when a new one arrives. Gantry only reads the files; it never changes them.
+Claude can show you files. When it sends a document, a screenshot or a chart, it opens in a pane beside its session:
+markdown GitHub style, code with syntax colors, images with zoom, PDFs as a scroll of pages. Files reload while you
+look at them, and a chip and a pop-up tell you when a new one arrives. Gantry only reads the files; it never changes
+them.
 
 ![A guide Claude sent, open in the preview pane beside its session](docs/images/preview-pane.png)
 

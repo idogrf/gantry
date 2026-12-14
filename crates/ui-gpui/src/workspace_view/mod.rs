@@ -384,6 +384,20 @@ pub struct WorkspaceView {
     preview_task: Option<Task<()>>,
     /// What each preview's sidebar entry last got (title, directory), to refresh it when it changes.
     preview_rows: HashMap<NodeId, (String, PathBuf)>,
+    /// The PDF helpers of this window, their page cache and bitmaps.
+    pdf: crate::pdf_renderer::PdfRenderers,
+    /// The newest version (file key) of each shown PDF whose bytes arrived.
+    pdf_latest: HashMap<app_core::preview_reads::FileKey, u64>,
+    /// The version each reloaded PDF showed before its newest one: its pages are drawn until the new ones arrive.
+    pdf_previous: HashMap<app_core::preview_reads::FileKey, u64>,
+    /// The bytes of each PDF version a preview shows or loads, to show it to the renderer again.
+    pdf_bytes: HashMap<u64, Arc<[u8]>>,
+    /// Every page bitmap the renderer delivered; its atlas tile is freed once nothing else holds it.
+    pdf_drawn: Vec<Arc<gpui::RenderImage>>,
+    /// The renderer's timer is running.
+    pdf_ticking: bool,
+    /// Passes the helpers' messages to the renderer as they arrive.
+    pdf_events: Option<Task<()>>,
     /// Spawn request id → leaf waiting for it.
     pending: HashMap<u64, NodeId>,
     next_request: u64,
@@ -702,6 +716,13 @@ impl WorkspaceView {
             watch_sent: HashMap::new(),
             watch_fresh: HashSet::new(),
             preview_rows: HashMap::new(),
+            pdf: crate::pdf_renderer::PdfRenderers::new(crate::pdf_renderer::HelperCommand::current()),
+            pdf_latest: HashMap::new(),
+            pdf_previous: HashMap::new(),
+            pdf_bytes: HashMap::new(),
+            pdf_drawn: Vec::new(),
+            pdf_ticking: false,
+            pdf_events: None,
             reads: Default::default(),
             decoded: HashMap::new(),
             parsing: HashMap::new(),
@@ -826,6 +847,7 @@ impl WorkspaceView {
         this.release_task = Some(this.start_release_timer(cx));
         this.git_task = Some(Self::start_git_timer(window, cx));
         this.preview_task = Some(Self::start_preview_timer(window, cx));
+        this.pdf_events = Some(this.start_pdf_events(cx));
         let leaves: Vec<NodeId> = this.workspace.leaves.keys().copied().collect();
         for leaf in leaves {
             if this.workspace.is_preview(leaf) {

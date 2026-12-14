@@ -12,3 +12,8 @@ workspace = true
 app-core.workspace = true
 comrak.workspace = true
 syntect.workspace = true
+hayro.workspace = true
+protocol.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }

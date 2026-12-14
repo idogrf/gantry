@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use app_core::menus::{all_files_menu, preview_menu};
 use app_core::preview::{
@@ -18,14 +18,17 @@ use app_core::workspace::PreviewPlace;
 use gpui::{App, AppContext, ClipboardItem, Context, Task, Window};
 use preview_doc::highlight::highlight_file;
 use preview_doc::markdown::{self, LinkTarget, MAX_MARKDOWN_BYTES};
+use preview_doc::pdf_wire::LoadFailure;
 use protocol::host::HostId;
 use protocol::message::SentFile;
 
 use super::layout::start_rects;
 use super::{PreviewSlot, WorkspaceView};
 use crate::context_menu::OpenMenu;
+use crate::pdf_renderer::{FileStatus, RendererEvent, file_key};
 use crate::preview_view::{
-    Content, MAX_IMAGES_IN_VIEW, PreviewEvent, PreviewModel, PreviewTab, PreviewView, now_ms, same_content,
+    Content, MAX_IMAGES_IN_VIEW, PDF_BROKEN, PDF_ENCRYPTED, PDF_WRONG_BUILD, PdfWant, PreviewEvent, PreviewModel,
+    PreviewTab, PreviewView, now_ms, same_content,
 };
 use crate::settings_store::SettingsStore;
 
@@ -78,6 +81,9 @@ fn same_model(a: &PreviewModel, b: &PreviewModel) -> bool {
         && a.host_card == b.host_card
         && a.can_open == b.can_open
         && same_content(&a.content, &b.content)
+        && a.pdf_failed == b.pdf_failed
+        && a.pdf_pages.len() == b.pdf_pages.len()
+        && a.pdf_pages.iter().all(|(page, x)| b.pdf_pages.get(page).is_some_and(|y| Arc::ptr_eq(x, y)))
         && a.images.len() == b.images.len()
         && a.images.iter().all(|(path, x)| b.images.get(path).is_some_and(|y| same_content(x, y)))
         && a.closed == b.closed
@@ -112,14 +118,16 @@ pub(super) struct ParseJob {
     pub mtime_ms: u64,
 }
 
-/// What `decode_now` makes of a file: content at once, or a parse for the background executor.
+/// What `decode_now` makes of a file: content at once, a parse for the background executor, or a PDF's bytes for
+/// its helper.
 enum Decode {
     Ready(Content),
     Parse(ParseJob),
+    Pdf { data: Arc<[u8]>, mtime_ms: u64 },
 }
 
 /// What the pane shows for `path` given the last reply about it (`None` = no reply yet): everything that needs no
-/// parsing at once (an image is only header-checked), text and markdown as a job.
+/// parsing at once (an image is only header-checked), text and markdown as a job, a PDF's bytes for its helper.
 fn decode_now(path: &Path, shown: Option<&Shown>) -> Decode {
     let kind = kind_of(path);
     if !is_read(kind) {
@@ -156,6 +164,7 @@ fn decode_now(path: &Path, shown: Option<&Shown>) -> Decode {
         FileKind::Text => job(ParseKind::Text),
         FileKind::Markdown => job(ParseKind::Markdown),
         FileKind::Unknown => job(ParseKind::Unknown),
+        FileKind::Pdf => Decode::Pdf { data: data.clone(), mtime_ms },
         _ => Decode::Ready(Content::Unsupported { size: Some(data.len() as u64) }),
     }
 }
@@ -190,8 +199,69 @@ fn run_parse(job: &ParseJob) -> Content {
 fn ready_content(path: &Path) -> Content {
     match decode_now(path, None) {
         Decode::Ready(content) => content,
-        Decode::Parse(_) => Content::Loading,
+        Decode::Parse(_) | Decode::Pdf { .. } => Content::Loading,
     }
+}
+
+/// How often the PDF renderer's tick runs (its watchdog and idle end) while a PDF is on screen or a helper lives.
+const PDF_TICK: Duration = Duration::from_secs(1);
+
+/// What a PDF version shows given where its helper stands: its pages once loaded, a card when it will not be shown,
+/// `None` while it loads (or was never shown).
+fn pdf_content(key: u64, status: Option<FileStatus>, sizes: Option<&[(f32, f32)]>) -> Option<Content> {
+    match status? {
+        FileStatus::Loading => None,
+        FileStatus::Ready => Some(Content::Pdf { key, pages: sizes?.into() }),
+        FileStatus::Failed(failure) => Some(failure_card(failure)),
+        FileStatus::WrongBuild => Some(Content::PdfCard { title: PDF_WRONG_BUILD, detail: None }),
+    }
+}
+
+/// The card of a PDF that did not open.
+fn failure_card(failure: LoadFailure) -> Content {
+    match failure {
+        LoadFailure::Encrypted => Content::PdfCard { title: PDF_ENCRYPTED, detail: None },
+        LoadFailure::Broken(reason) => Content::PdfCard { title: PDF_BROKEN, detail: Some(reason) },
+    }
+}
+
+/// One wish for a PDF version shown in several panes: every pane's visible pages first (in pane order, each once),
+/// then their look-ahead pages, at the widest width asked.
+fn merge_wants(wants: &[PdfWant]) -> PdfWant {
+    let mut wanted: Vec<usize> = Vec::new();
+    let visible_pages = wants.iter().flat_map(|want| &want.wanted[..want.visible.min(want.wanted.len())]);
+    for &page in visible_pages {
+        if !wanted.contains(&page) {
+            wanted.push(page);
+        }
+    }
+    let visible = wanted.len();
+    let ahead = wants.iter().flat_map(|want| &want.wanted[want.visible.min(want.wanted.len())..]);
+    for &page in ahead {
+        if !wanted.contains(&page) {
+            wanted.push(page);
+        }
+    }
+    PdfWant { wanted, visible, width_px: wants.iter().map(|want| want.width_px).max().unwrap_or(0) }
+}
+
+/// The bitmap to draw for each wanted page: the one at the wanted width (`exact`), else the closest width held
+/// (`any`, drawn stretched until the right one arrives), else none.
+fn page_bitmaps<T>(
+    want: &PdfWant,
+    exact: impl Fn(usize, u32) -> Option<T>,
+    any: impl Fn(usize, u32) -> Option<T>,
+) -> HashMap<usize, T> {
+    want.wanted
+        .iter()
+        .filter_map(|&page| Some((page, exact(page, want.width_px).or_else(|| any(page, want.width_px))?)))
+        .collect()
+}
+
+/// Whether a reloaded PDF still draws its previous version's pages: while that version's helper lives (`alive`) and
+/// not every visible page of the new version has a bitmap yet (no visible pages = not reported yet).
+fn keeps_previous(alive: bool, visible: &[usize], arrived: impl Fn(usize) -> bool) -> bool {
+    alive && (visible.is_empty() || !visible.iter().all(|&page| arrived(page)))
 }
 
 /// The source text of text or markdown content.
@@ -282,9 +352,10 @@ fn needs_refill(decoded: bool, parsing: bool, shown: Option<&Shown>) -> bool {
 }
 
 /// The decoded files to drop: those no preview lists (and no document shows as an `in_view` image), those whose bytes
-/// the cache no longer holds, and the images, parsed text and parsed markdown that are neither the active file of some
-/// preview nor in view in a document (GPUI keeps a full bitmap and an atlas tile for each decoded image, a parse is
-/// about three times its file; one is decoded again from the cached bytes when its tab is shown or it scrolls back).
+/// the cache no longer holds, and the images, parsed text, parsed markdown and PDFs (loaded or still loading) that are
+/// neither the active file of some preview nor in view in a document (GPUI keeps a full bitmap and an atlas tile for
+/// each decoded image, a parse is about three times its file; one is decoded again from the cached bytes when its tab
+/// is shown or it scrolls back, which also starts a PDF's load again).
 /// An in-view image is never dropped for being inactive: only the view's next report ends that.
 fn stale_decoded(
     decoded: &HashMap<FileKey, Content>,
@@ -299,8 +370,14 @@ fn stale_decoded(
             let shown = in_view.contains(*key);
             !(listed.contains(*key) || shown)
                 || !cached(key)
-                || (matches!(content, Content::Image { .. } | Content::Text { .. } | Content::Markdown(_))
-                    && !active.contains(*key)
+                || (matches!(
+                    content,
+                    Content::Image { .. }
+                        | Content::Text { .. }
+                        | Content::Markdown(_)
+                        | Content::Pdf { .. }
+                        | Content::Loading
+                ) && !active.contains(*key)
                     && !shown)
         })
         .map(|(key, _)| key.clone())
@@ -459,11 +536,184 @@ impl WorkspaceView {
         }
     }
 
-    /// What the previews in view need after the session list, the tab or the window changed: their files marked seen
-    /// and the ones not cached asked for.
+    /// What the previews in view need after the session list, the tab or the window changed: their files marked seen,
+    /// the ones not cached asked for and their PDFs shown to the renderer.
     pub(super) fn previews_in_view(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.mark_previews_seen(window, cx);
         self.ask_previews(window, cx);
+        self.pdf_refresh(cx);
+    }
+
+    /// The task that hands each helper message to the renderer as it arrives (all that are waiting at once), then
+    /// shows what changed. Never waits for a timer.
+    pub(super) fn start_pdf_events(&self, cx: &mut Context<Self>) -> Task<()> {
+        let events = self.pdf.events();
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                let mut messages = vec![first];
+                while let Ok(more) = events.try_recv() {
+                    messages.push(more);
+                }
+                let applied = this.update(cx, |view, cx| {
+                    let now = Instant::now();
+                    let mut out = Vec::new();
+                    for message in messages {
+                        out.extend(view.pdf.handle(message, now));
+                    }
+                    view.apply_pdf_events(out, cx);
+                });
+                if applied.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// The PDF versions on screen, with the pages their view wants: the active file of each preview pane in the
+    /// visible tab (focused window or not). Each pane's shown version and, while a reload loads, the newer one.
+    fn pdfs_on_screen(&self, cx: &App) -> Vec<(u64, PdfWant)> {
+        let Some(tab) = self.workspace.active_tab().filter(|tab| !tab.settings) else { return Vec::new() };
+        let mut wants: Vec<(u64, Vec<PdfWant>)> = Vec::new();
+        for leaf in tab.root.leaves() {
+            let Some(slot) = self.previews.get(&leaf) else { continue };
+            // A host card covers the pane: nothing to render.
+            if self.workspace.leaves.get(&leaf).is_some_and(|entry| self.host_card(&entry.host).is_some()) {
+                continue;
+            }
+            let Some((file, id)) = self.active_file(leaf, cx) else { continue };
+            let want = slot.view.read(cx).pdf_want(Some(&id)).cloned().unwrap_or_default();
+            let shown = match self.decoded.get(&file) {
+                Some(Content::Pdf { key, .. }) => Some(*key),
+                _ => None,
+            };
+            let mut keys: Vec<u64> = shown.into_iter().chain(self.pdf_latest.get(&file).copied()).collect();
+            keys.dedup();
+            for key in keys {
+                match wants.iter_mut().find(|(listed, _)| *listed == key) {
+                    Some((_, listed)) => listed.push(want.clone()),
+                    None => wants.push((key, vec![want.clone()])),
+                }
+            }
+        }
+        wants.into_iter().map(|(key, wants)| (key, merge_wants(&wants))).collect()
+    }
+
+    /// Show the renderer every PDF on screen, and stop drawing a previous version once it is no longer needed
+    /// (`keeps_previous`); whether any PDF is on screen.
+    fn show_pdfs(&mut self, cx: &App) -> bool {
+        let now = Instant::now();
+        let shown = self.pdfs_on_screen(cx);
+        for (key, want) in &shown {
+            if let Some(bytes) = self.pdf_bytes.get(key) {
+                self.pdf.show(*key, bytes.clone(), want.wanted.clone(), want.visible, want.width_px, now);
+            }
+        }
+        let (pdf, decoded) = (&self.pdf, &self.decoded);
+        self.pdf_previous.retain(|file, previous| {
+            let Some(Content::Pdf { key, .. }) = decoded.get(file) else { return pdf.status(*previous).is_some() };
+            let visible = shown
+                .iter()
+                .find(|(shown, _)| shown == key)
+                .map_or(&[][..], |(_, want)| &want.wanted[..want.visible.min(want.wanted.len())]);
+            keeps_previous(pdf.status(*previous).is_some(), visible, |page| pdf.any_image(*key, page, 0).is_some())
+        });
+        !shown.is_empty()
+    }
+
+    /// Forget the PDF versions no preview shows or loads: the newest version of files no preview has active, and the
+    /// bytes of versions neither newest nor drawn.
+    fn prune_pdfs(&mut self, cx: &App) {
+        let active = self.active_keys(cx);
+        self.pdf_latest.retain(|file, _| active.contains(file));
+        self.pdf_previous.retain(|file, _| active.contains(file));
+        let drawn = self.decoded.values().filter_map(|content| match content {
+            Content::Pdf { key, .. } => Some(*key),
+            _ => None,
+        });
+        let keep: HashSet<u64> = self.pdf_latest.values().copied().chain(drawn).collect();
+        self.pdf_bytes.retain(|key, _| keep.contains(key));
+    }
+
+    /// Show the renderer the PDFs on screen and tick it at once (a view reported new pages, a file arrived, the tab
+    /// changed), then keep its timer running while needed.
+    fn pdf_refresh(&mut self, cx: &mut Context<Self>) {
+        self.prune_pdfs(cx);
+        if !self.show_pdfs(cx) && !self.pdf.active() {
+            return;
+        }
+        let events = self.pdf.tick(Instant::now());
+        self.apply_pdf_events(events, cx);
+        self.start_pdf_timer(cx);
+    }
+
+    /// Start the renderer's timer unless it runs. It ticks every `PDF_TICK` while a PDF is on screen or a helper lives
+    /// (`PdfRenderers::active`), showing every on-screen PDF just before each tick, and stops when neither holds. It
+    /// never asks for frames.
+    fn start_pdf_timer(&mut self, cx: &mut Context<Self>) {
+        if self.pdf_ticking {
+            return;
+        }
+        self.pdf_ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PDF_TICK).await;
+                if !this.update(cx, |view, cx| view.pdf_timer_tick(cx)).unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One tick of the renderer's timer; whether the timer goes on.
+    fn pdf_timer_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        self.prune_pdfs(cx);
+        let on_screen = self.show_pdfs(cx);
+        let events = self.pdf.tick(Instant::now());
+        self.apply_pdf_events(events, cx);
+        self.pdf_ticking = on_screen || self.pdf.active();
+        self.pdf_ticking
+    }
+
+    /// Apply what the renderer reported: a version that opened (or will not) changes the content of the files that
+    /// show or load it; a page that arrived or failed is picked up by the models.
+    fn apply_pdf_events(&mut self, events: Vec<RendererEvent>, cx: &mut Context<Self>) {
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            let (key, content) = match event {
+                RendererEvent::Loaded(key, sizes) => (key, Content::Pdf { key, pages: sizes.into() }),
+                RendererEvent::LoadFailed(key, failure) => (key, failure_card(failure)),
+                RendererEvent::WrongBuild(key) => (key, Content::PdfCard { title: PDF_WRONG_BUILD, detail: None }),
+                RendererEvent::Page(key, page, width_px, image) => {
+                    tracing::trace!(key, page, width_px, "a PDF page arrived");
+                    self.pdf_drawn.push(image);
+                    continue;
+                }
+                RendererEvent::PageFailed(key, page, width_px) => {
+                    tracing::debug!(key, page, width_px, "a PDF page could not be rendered");
+                    continue;
+                }
+            };
+            // The files loading this version as their newest, and the ones still drawing it.
+            let loading = self.pdf_latest.iter().filter(|(_, latest)| **latest == key).map(|(file, _)| file);
+            let drawing = self.decoded.iter().filter_map(|(file, content)| match content {
+                Content::Pdf { key: shown, .. } if *shown == key => Some(file),
+                _ => None,
+            });
+            let files: Vec<FileKey> = loading.chain(drawing).cloned().collect();
+            for file in files {
+                // A new version replacing a shown one: the old pages stay drawn until the new ones arrive.
+                if let (Content::Pdf { .. }, Some(Content::Pdf { key: old, .. })) = (&content, self.decoded.get(&file))
+                    && *old != key
+                {
+                    self.pdf_previous.insert(file.clone(), *old);
+                }
+                self.decoded.insert(file, content.clone());
+            }
+        }
+        self.push_models(cx);
     }
 
     /// With the window active, each preview in the visible tab has seen its active file.
@@ -546,6 +796,13 @@ impl WorkspaceView {
             }
             image.remove_asset(cx);
         }
+        // A page bitmap held only here has left the renderer's cache and every model: free its atlas tile.
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pdf_drawn).into_iter().partition(|image| Arc::strong_count(image) == 1);
+        self.pdf_drawn = kept;
+        for image in gone {
+            cx.drop_image(image, Some(window));
+        }
     }
 
     /// Decode each shown file the cache holds but `decoded` lost (it was unlisted for a while, and the daemon answers
@@ -579,6 +836,18 @@ impl WorkspaceView {
             Decode::Ready(content) => {
                 self.parse_queued.remove(&key);
                 self.decoded.insert(key, content)
+            }
+            Decode::Pdf { data, mtime_ms } => {
+                self.parse_queued.remove(&key);
+                let pdf = file_key(&key.host, &key.path, mtime_ms);
+                self.pdf_bytes.insert(pdf, data);
+                self.pdf_latest.insert(key.clone(), pdf);
+                match pdf_content(pdf, self.pdf.status(pdf), self.pdf.sizes(pdf)) {
+                    Some(content) => self.decoded.insert(key, content),
+                    // A reload: the older version stays shown until this one is ready (`pdfs_on_screen` loads it).
+                    None if matches!(self.decoded.get(&key), Some(Content::Pdf { .. })) => None,
+                    None => self.decoded.insert(key, Content::Loading),
+                }
             }
             Decode::Parse(_) if !self.active_keys(cx).contains(&key) => None,
             Decode::Parse(job) => {
@@ -972,7 +1241,8 @@ impl WorkspaceView {
                 let key = FileKey { host: host.clone(), path: file.path.clone() };
                 match self.decoded.get(&key) {
                     Some(content) => content.clone(),
-                    // Never-read types (HTML, PDF) have no decoded entry: their card comes from the type alone.
+                    // Never-read types (HTML, and the types the pane does not preview) have no decoded entry: their
+                    // card comes from the type alone.
                     None => ready_content(&file.path),
                 }
             }
@@ -985,6 +1255,35 @@ impl WorkspaceView {
                 .filter_map(|key| Some((key.path.clone(), self.decoded.get(&key)?.clone())))
                 .collect(),
             _ => HashMap::new(),
+        };
+        let previous = match (&host, file) {
+            (Some(host), Some(file)) => {
+                self.pdf_previous.get(&FileKey { host: host.clone(), path: file.path.clone() }).copied()
+            }
+            _ => None,
+        };
+        let (pdf_pages, pdf_failed) = match (&content, self.previews.get(&leaf).map(|slot| slot.view.read(cx))) {
+            (Content::Pdf { key, .. }, Some(view)) => match view.pdf_want(active.as_deref()) {
+                Some(want) => (
+                    page_bitmaps(
+                        want,
+                        |page, width| self.pdf.page_image(*key, page, width),
+                        // Then the previous version's page, while a reload's own pages render.
+                        |page, width| {
+                            self.pdf
+                                .any_image(*key, page, width)
+                                .or_else(|| previous.and_then(|previous| self.pdf.any_image(previous, page, width)))
+                        },
+                    ),
+                    want.wanted
+                        .iter()
+                        .copied()
+                        .filter(|&page| self.pdf.page_failed(*key, page, want.width_px))
+                        .collect(),
+                ),
+                None => Default::default(),
+            },
+            _ => Default::default(),
         };
         let can_open = match (&host, file) {
             (Some(host), Some(file)) => {
@@ -1013,6 +1312,8 @@ impl WorkspaceView {
             images,
             host_card: self.workspace.leaves.get(&leaf).and_then(|entry| self.host_card(&entry.host)),
             can_open,
+            pdf_pages,
+            pdf_failed,
         }
     }
 
@@ -1055,8 +1356,16 @@ impl WorkspaceView {
         }
     }
 
-    /// Give each preview view its model when something it draws changed; whether a sidebar entry's row changed.
+    /// Give each preview view its model when something it draws changed, then show the renderer the PDFs on screen;
+    /// whether a sidebar entry's row changed.
     fn push_preview_models(&mut self, cx: &mut Context<Self>) -> bool {
+        let rows_changed = self.push_models(cx);
+        self.pdf_refresh(cx);
+        rows_changed
+    }
+
+    /// Give each preview view its model when something it draws changed; whether a sidebar entry's row changed.
+    fn push_models(&mut self, cx: &mut Context<Self>) -> bool {
         self.refill_decoded(cx);
         let leaves: Vec<NodeId> = self.previews.keys().copied().collect();
         let mut rows_changed = false;
@@ -1186,6 +1495,10 @@ impl WorkspaceView {
                 self.push_preview_models(cx);
                 cx.defer_in(window, |this, window, cx| this.flush_releases(window, cx));
             }
+            // The cached pages at the new place go into the model, then the renderer hears the new wish at once.
+            PreviewEvent::PdfInView => {
+                self.push_preview_models(cx);
+            }
         }
     }
 }
@@ -1284,7 +1597,87 @@ mod tests {
             images: HashMap::new(),
             host_card: None,
             can_open: false,
+            pdf_pages: HashMap::new(),
+            pdf_failed: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn two_panes_on_one_pdf_merge_their_wants() {
+        let top = PdfWant { wanted: vec![0, 1, 2, 3, 4], visible: 2, width_px: 800 };
+        let further = PdfWant { wanted: vec![7, 8, 9, 10, 6], visible: 2, width_px: 1200 };
+        let overlapping = PdfWant { wanted: vec![1, 2, 3], visible: 2, width_px: 600 };
+        let merged = merge_wants(&[top.clone(), further, overlapping]);
+        // Every pane's visible pages first, each once, then the look-ahead; the widest width.
+        assert_eq!(merged.wanted, [0, 1, 7, 8, 2, 3, 4, 9, 10, 6]);
+        assert_eq!(merged.visible, 5);
+        assert_eq!(merged.width_px, 1200);
+        assert_eq!(merge_wants(std::slice::from_ref(&top)), top, "one pane is its own wish");
+        assert_eq!(merge_wants(&[]), PdfWant::default());
+    }
+
+    #[test]
+    fn stale_bitmap_used_until_new_width_arrives() {
+        // The renderer holds page 0 at 800 px and 1600 px, page 1 only at 800 px, page 2 not at all.
+        let held = [(0, 800), (0, 1600), (1, 800)];
+        let exact = |page: usize, width: u32| held.contains(&(page, width)).then_some((page, width));
+        let any = |page: usize, _: u32| held.iter().copied().find(|(p, _)| *p == page);
+        let want = PdfWant { wanted: vec![0, 1, 2], visible: 2, width_px: 1600 };
+        let picked = page_bitmaps(&want, exact, any);
+        assert_eq!(picked.get(&0), Some(&(0, 1600)), "the exact width first");
+        assert_eq!(picked.get(&1), Some(&(1, 800)), "else the old width, drawn stretched");
+        assert_eq!(picked.get(&2), None, "else nothing: a blank page");
+        assert_eq!(picked.len(), 2);
+    }
+
+    #[test]
+    fn previous_version_stays_until_the_visible_pages_arrive() {
+        let arrived = |page: usize| page < 2;
+        assert!(keeps_previous(true, &[1, 2], arrived), "page 2 has not arrived");
+        assert!(!keeps_previous(true, &[0, 1], arrived), "every visible page arrived");
+        assert!(keeps_previous(true, &[], arrived), "nothing reported yet");
+        assert!(!keeps_previous(false, &[1, 2], arrived), "the old helper ended");
+    }
+
+    #[test]
+    fn pdf_states_pick_their_card() {
+        let sizes = [(612.0, 792.0)];
+        assert!(pdf_content(1, None, None).is_none());
+        assert!(pdf_content(1, Some(FileStatus::Loading), None).is_none());
+        assert!(matches!(
+            pdf_content(1, Some(FileStatus::Ready), Some(&sizes)),
+            Some(Content::Pdf { key: 1, pages }) if pages.len() == 1
+        ));
+        let card = |status| match pdf_content(1, Some(status), None) {
+            Some(Content::PdfCard { title, detail }) => (title, detail),
+            _ => panic!("not a card"),
+        };
+        assert_eq!(card(FileStatus::Failed(LoadFailure::Encrypted)), ("This PDF is password-protected", None));
+        assert_eq!(
+            card(FileStatus::Failed(LoadFailure::Broken("bad xref".into()))),
+            ("This PDF couldn't be opened", Some("bad xref".to_string()))
+        );
+        assert_eq!(card(FileStatus::WrongBuild), ("Restart Gantry to view PDFs", None));
+        // A PDF never has text to copy.
+        assert!(!bytes_are_source(FileKind::Pdf, b"%PDF-1.7"));
+        assert!(source_text(&Content::Pdf { key: 1, pages: sizes.into() }).is_none());
+    }
+
+    #[test]
+    fn pdf_pages_count_in_same_model() {
+        let image = Arc::new(gpui::RenderImage::new(Vec::new()));
+        let mut a = model();
+        let mut b = model();
+        assert!(same_model(&a, &b));
+        a.pdf_pages.insert(0, image.clone());
+        assert!(!same_model(&a, &b));
+        b.pdf_pages.insert(0, image.clone());
+        assert!(same_model(&a, &b));
+        b.pdf_pages.insert(0, Arc::new(gpui::RenderImage::new(Vec::new())));
+        assert!(!same_model(&a, &b), "another bitmap of the page draws again");
+        b.pdf_pages.insert(0, image);
+        b.pdf_failed.insert(3);
+        assert!(!same_model(&a, &b));
     }
 
     #[test]
@@ -1341,7 +1734,7 @@ mod tests {
     fn ready(path: &str, shown: Option<&Shown>) -> Content {
         match decode_now(Path::new(path), shown) {
             Decode::Ready(content) => content,
-            Decode::Parse(_) => panic!("{path} was deferred"),
+            Decode::Parse(_) | Decode::Pdf { .. } => panic!("{path} was deferred"),
         }
     }
 
@@ -1350,13 +1743,14 @@ mod tests {
         match decode_now(Path::new(path), Some(shown)) {
             Decode::Ready(content) => content,
             Decode::Parse(job) => run_parse(&job),
+            Decode::Pdf { .. } => panic!("{path} is a PDF"),
         }
     }
 
     fn job_kind(path: &str, shown: &Shown) -> Option<ParseKind> {
         match decode_now(Path::new(path), Some(shown)) {
             Decode::Parse(job) => Some(job.kind),
-            Decode::Ready(_) => None,
+            Decode::Ready(_) | Decode::Pdf { .. } => None,
         }
     }
 
@@ -1367,7 +1761,12 @@ mod tests {
         assert_eq!(job_kind("/a.xyz", &bytes(b"x".to_vec())), Some(ParseKind::Unknown));
         assert!(matches!(ready("/a.png", Some(&bytes(png(1, 1)))), Content::Image { natural: (1., 1.), .. }));
         assert!(matches!(ready("/a.md", None), Content::Loading));
-        assert!(matches!(ready("/report.pdf", None), Content::Unsupported { size: None }));
+        assert!(matches!(ready("/report.pdf", None), Content::Loading));
+        assert!(matches!(ready("/data.csv", None), Content::Unsupported { size: None }));
+        assert!(matches!(
+            decode_now(Path::new("/report.pdf"), Some(&bytes(b"%PDF-1.7".to_vec()))),
+            Decode::Pdf { mtime_ms: 1, .. }
+        ));
         assert!(matches!(ready("/page.html", None), Content::Html));
         assert!(matches!(ready("/a.md", Some(&Shown::Missing)), Content::Missing));
         assert!(matches!(ready("/a.md", Some(&Shown::TooLarge { size: 9 })), Content::TooLarge(Some(9))));
@@ -1443,7 +1842,7 @@ mod tests {
     #[test]
     fn a_never_read_file_without_a_decoded_entry_shows_its_card() {
         assert!(matches!(ready_content(Path::new("/page.html")), Content::Html));
-        let pdf = ready_content(Path::new("/report.pdf"));
+        let pdf = ready_content(Path::new("/data.csv"));
         assert!(matches!(pdf, Content::Unsupported { size: None }));
         assert!(matches!(ready_content(Path::new("/a.md")), Content::Loading));
         // A deleted local file of that type cannot open (the existence check applies to these cards).
@@ -1627,6 +2026,22 @@ mod tests {
         assert_eq!(gone, [key("/other.md"), key("/other.txt")]);
         // Activated later: nothing is decoded, the bytes are cached, so it is made again.
         assert!(needs_refill(false, false, Some(&bytes(b"# b".to_vec()))));
+    }
+
+    #[test]
+    fn an_inactive_pdf_is_dropped_loaded_or_still_loading() {
+        let decoded: HashMap<FileKey, Content> = [
+            (key("/shown.pdf"), Content::Pdf { key: 1, pages: [(612.0, 792.0)].into() }),
+            (key("/loading.pdf"), Content::Loading),
+            (key("/open.pdf"), Content::Pdf { key: 2, pages: [(612.0, 792.0)].into() }),
+        ]
+        .into();
+        let listed: HashSet<FileKey> = ["/shown.pdf", "/loading.pdf", "/open.pdf"].into_iter().map(key).collect();
+        let active: HashSet<FileKey> = [key("/open.pdf")].into();
+        let mut gone = stale_decoded(&decoded, &listed, &active, &HashSet::new(), |_| true);
+        gone.sort_by(|a, b| a.path.cmp(&b.path));
+        // Shown again later, each is decoded again from the cached bytes, so a load left behind never sticks.
+        assert_eq!(gone, [key("/loading.pdf"), key("/shown.pdf")]);
     }
 
     #[test]

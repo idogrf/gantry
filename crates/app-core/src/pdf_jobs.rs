@@ -1,7 +1,8 @@
 //! Render queue, watchdog and page cache for one PDF helper process (pure: no processes, no clock reads).
 //!
 //! The caller owns the helper. It asks [`Jobs::next_action`] what to do next, does it, and reports what happened
-//! through the `on_*` methods. Time is always passed in.
+//! through the `on_*` methods. Time is always passed in. When the caller ends an idle helper it drops the [`Jobs`]
+//! (or just stops calling [`Jobs::next_action`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ pub type PageKey = (u64, usize, u32);
 /// Where a helper is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Being started, or loaded but the file is not loaded yet.
+    /// Being started, or started and not asked to load the file yet.
     Starting,
     /// `Load` sent, no answer yet.
     Loading,
@@ -148,11 +149,6 @@ impl Jobs {
         self.failed.contains(&(page, width_px))
     }
 
-    /// Forget every failed page (the file changed).
-    pub fn clear_failed(&mut self) {
-        self.failed.clear();
-    }
-
     /// The helper's hello was accepted.
     pub fn on_hello_ok(&mut self) {
         if self.phase == Phase::Spawned {
@@ -165,7 +161,6 @@ impl Jobs {
         if self.phase == Phase::Loading {
             self.phase = Phase::Ready;
             self.pages = page_count;
-            self.load_failures = 0;
         }
     }
 
@@ -180,6 +175,7 @@ impl Jobs {
     pub fn on_page(&mut self, id: u64) -> Option<(usize, u32)> {
         let flight = self.in_flight.filter(|f| f.id == id)?;
         self.in_flight = None;
+        self.load_failures = 0;
         Some((flight.page, flight.width_px))
     }
 
@@ -187,11 +183,13 @@ impl Jobs {
     pub fn on_page_failed(&mut self, id: u64) {
         if let Some(flight) = self.in_flight.filter(|f| f.id == id) {
             self.in_flight = None;
+            self.load_failures = 0;
             self.failed.insert((flight.page, flight.width_px));
         }
     }
 
-    /// The helper exited by itself (not for a kill the caller was told to do).
+    /// The helper exited by itself. Never call it for a kill that [`Jobs`] asked for, including a late exit notice of
+    /// that killed process.
     pub fn on_exit(&mut self, now: Instant) {
         match self.phase {
             Phase::NeedSpawn | Phase::GaveUp => {}
@@ -245,12 +243,15 @@ impl Jobs {
 
     /// The helper is gone (exited or about to be killed): fail what it was doing and plan a new one.
     fn lost(&mut self, now: Instant) {
-        if let Some(flight) = self.in_flight.take() {
+        let flight = self.in_flight.take();
+        if let Some(flight) = flight {
+            // A page that kills the helper is failed at that width, which bounds the restarts.
             self.failed.insert((flight.page, flight.width_px));
         }
-        if self.phase == Phase::Ready {
+        if self.phase == Phase::Ready && flight.is_some() {
             self.phase = Phase::NeedSpawn;
         } else {
+            // Start-up, Load, or a helper that died with nothing in flight: counts toward giving up.
             self.load_failures += 1;
             if self.load_failures >= LOAD_TRIES {
                 self.give_up(GiveUp::Crashed);
@@ -496,13 +497,29 @@ mod tests {
         jobs.on_hello_ok();
         assert_eq!(jobs.next_action(t10, none), Some(Action::SendLoad));
         jobs.on_loaded(3);
-        // The success reset the count: a later crash and one more load crash do not give up.
-        jobs.on_exit(t10);
-        assert_eq!(jobs.next_action(t10, none), Some(Action::Spawn));
-        jobs.on_hello_ok();
-        jobs.next_action(t10, none);
+        jobs.set_wanted(vec![0], W);
+        // A page reply resets the count: the earlier load timeout no longer adds to this exit.
+        assert_eq!(jobs.next_action(t10, none), render(1, 0));
+        jobs.on_page(1);
         jobs.on_exit(t10);
         assert_eq!(jobs.state(), State::Starting);
+        assert_eq!(jobs.next_action(t10, none), Some(Action::Spawn));
+    }
+
+    #[test]
+    fn ready_idle_crash_loop_is_bounded() {
+        let t0 = Instant::now();
+        let mut jobs = Jobs::new(t0);
+        for _ in 0..2 {
+            assert_eq!(jobs.next_action(t0, none), Some(Action::Spawn));
+            jobs.on_hello_ok();
+            assert_eq!(jobs.next_action(t0, none), Some(Action::SendLoad));
+            jobs.on_loaded(4);
+            jobs.on_exit(t0);
+        }
+        assert_eq!(jobs.state(), State::GaveUp);
+        assert_eq!(jobs.gave_up(), Some(&GiveUp::Crashed));
+        assert_eq!(jobs.next_action(t0, none), None);
     }
 
     #[test]

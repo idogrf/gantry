@@ -17,6 +17,9 @@ pub const BEHIND: usize = 1;
 
 /// Height over width of a page whose size is unknown (A4).
 const DEFAULT_ASPECT: f32 = 1.414;
+/// The most a page's height may be over its width, or its width over its height; a page outside it is laid out like
+/// a page with no size.
+const MAX_ASPECT: f32 = 50.0;
 
 /// The next zoom in a direction: the next multiple of [`ZOOM_STEP`], clamped to the range.
 pub fn zoom_step(zoom: u16, larger: bool) -> u16 {
@@ -54,16 +57,22 @@ pub struct PdfLayout {
     pub gap: f32,
 }
 
+/// A page's height over its width, when it is a usable size: both sides finite and positive, and the aspect within
+/// 1/[`MAX_ASPECT`] … [`MAX_ASPECT`].
+fn aspect(&(w, h): &(f32, f32)) -> Option<f32> {
+    let aspect = h / w;
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (1.0 / MAX_ASPECT..=MAX_ASPECT).contains(&aspect))
+        .then_some(aspect)
+}
+
 /// Lay the pages out. Each page's own width fits `fit_width` at 100%, then `zoom` percent applies; a page with no
-/// usable size takes the aspect of the first good page (A4 when none).
+/// usable size (see `aspect`) takes the aspect of the first good page (A4 when none).
 pub fn layout(pages_pt: &[(f32, f32)], fit_width: f32, zoom: u16, ui_scale: f32) -> PdfLayout {
     let gap = PAGE_GAP * ui_scale;
     let scale = f32::from(zoom) / 100.0;
-    let good = |&(w, h): &(f32, f32)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
-    let fallback = pages_pt.iter().find(|p| good(p)).map_or(DEFAULT_ASPECT, |&(w, h)| h / w);
+    let fallback = pages_pt.iter().find_map(aspect).unwrap_or(DEFAULT_ASPECT);
     let width = fit_width * scale;
-    let sizes: Vec<(f32, f32)> =
-        pages_pt.iter().map(|p| if good(p) { (width, width * p.1 / p.0) } else { (width, width * fallback) }).collect();
+    let sizes: Vec<(f32, f32)> = pages_pt.iter().map(|p| (width, width * aspect(p).unwrap_or(fallback))).collect();
     let content_width = sizes.iter().fold(fit_width, |m, &(w, _)| m.max(w));
     let mut top = gap;
     let mut slots = Vec::with_capacity(sizes.len());
@@ -114,7 +123,8 @@ pub fn anchor_at(layout: &PdfLayout, scroll_top: f32) -> Anchor {
             return Anchor { page, fraction: 0.0 };
         }
         if scroll_top < s.top + s.height {
-            return Anchor { page, fraction: (scroll_top - s.top) / s.height };
+            let fraction = (scroll_top - s.top) / s.height;
+            return Anchor { page, fraction: if fraction.is_finite() { fraction } else { 0.0 } };
         }
     }
     Anchor { page: last, fraction: 1.0 }
@@ -124,7 +134,9 @@ pub fn anchor_at(layout: &PdfLayout, scroll_top: f32) -> Anchor {
 pub fn scroll_for(layout: &PdfLayout, anchor: Anchor) -> f32 {
     let Some(last) = layout.slots.len().checked_sub(1) else { return 0.0 };
     let s = &layout.slots[anchor.page.min(last)];
-    s.top + anchor.fraction * s.height
+    // A bad fraction would make `0 * inf` or NaN: the page's top then.
+    let fraction = if anchor.fraction.is_finite() { anchor.fraction.clamp(0.0, 1.0) } else { 0.0 };
+    s.top + fraction * s.height
 }
 
 /// Which way the user is scrolling.
@@ -207,6 +219,33 @@ mod tests {
         let empty = layout(&[], 600.0, 100, 1.0);
         assert_eq!(empty.total_height, 0.0);
         assert_eq!(counter(&empty, 0.0, 800.0), "0 / 0");
+    }
+
+    #[test]
+    fn extreme_aspect_is_clamped() {
+        let l = layout(&[(1.0, 1e30), (1e30, 1.0), (f32::INFINITY, 1.0), LETTER], 600.0, 100, 1.0);
+        for s in &l.slots {
+            assert!(s.height.is_finite() && s.height <= 50.0 * s.width, "{}", s.height);
+            assert!(near(s.height, 776.5), "{}", s.height);
+        }
+        assert!(l.total_height.is_finite());
+        // 50 to 1 is still a usable page.
+        assert!(near(layout(&[(10.0, 500.0)], 600.0, 100, 1.0).slots[0].height, 30_000.0));
+        let only = layout(&[(1.0, 1e30)], 600.0, 100, 1.0);
+        assert!(near(only.slots[0].height, 600.0 * 1.414));
+    }
+
+    #[test]
+    fn scroll_for_stays_finite() {
+        let l = layout(&[LETTER], 600.0, 100, 1.0);
+        for fraction in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 7.0] {
+            let top = scroll_for(&l, Anchor { page: 0, fraction });
+            assert!(top.is_finite() && top <= l.total_height, "{top}");
+        }
+        let empty = layout(&[], 600.0, 100, 1.0);
+        assert_eq!(scroll_for(&empty, Anchor { page: 3, fraction: f32::NAN }), 0.0);
+        let degenerate = layout(&[(0.0, 0.0), (f32::NAN, f32::INFINITY)], 600.0, 100, 1.0);
+        assert!(scroll_for(&degenerate, anchor_at(&degenerate, 5_000.0)).is_finite());
     }
 
     #[test]

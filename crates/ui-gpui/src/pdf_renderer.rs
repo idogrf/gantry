@@ -315,8 +315,12 @@ fn holds(file: &File, round: u64) -> bool {
 /// The bytes a page bitmap will take at `width_px`, from its size in points (0 while the sizes are unknown).
 fn estimate(sizes: Option<&[(f32, f32)]>, page: usize, width_px: u32) -> u64 {
     let Some(&(width_pt, height_pt)) = sizes.and_then(|sizes| sizes.get(page)) else { return 0 };
+    if width_px == 0 {
+        return 0;
+    }
     let width = f64::from(width_px);
-    let height = if width_pt > 0.0 { width * f64::from(height_pt) / f64::from(width_pt) } else { f64::INFINITY };
+    let aspect = f64::from(height_pt) / f64::from(width_pt);
+    let height = if aspect.is_finite() && aspect > 0.0 { width * aspect } else { f64::INFINITY };
     // The helper scales a page down to the pixel cap; `min` also turns a NaN into the cap.
     let pixels = (width * height).min(MAX_PAGE_PIXELS as f64);
     pixels as u64 * 4

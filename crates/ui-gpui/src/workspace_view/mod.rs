@@ -377,6 +377,8 @@ pub struct WorkspaceView {
     pdf: crate::pdf_renderer::PdfRenderers,
     /// The newest version (file key) of each shown PDF whose bytes arrived.
     pdf_latest: HashMap<app_core::preview_reads::FileKey, u64>,
+    /// The version each reloaded PDF showed before its newest one: its pages are drawn until the new ones arrive.
+    pdf_previous: HashMap<app_core::preview_reads::FileKey, u64>,
     /// The bytes of each PDF version a preview shows or loads, to show it to the renderer again.
     pdf_bytes: HashMap<u64, Arc<[u8]>>,
     /// Every page bitmap the renderer delivered; its atlas tile is freed once nothing else holds it.
@@ -705,6 +707,7 @@ impl WorkspaceView {
             preview_rows: HashMap::new(),
             pdf: crate::pdf_renderer::PdfRenderers::new(crate::pdf_renderer::HelperCommand::current()),
             pdf_latest: HashMap::new(),
+            pdf_previous: HashMap::new(),
             pdf_bytes: HashMap::new(),
             pdf_drawn: Vec::new(),
             pdf_ticking: false,

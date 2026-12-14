@@ -258,6 +258,12 @@ fn page_bitmaps<T>(
         .collect()
 }
 
+/// Whether a reloaded PDF still draws its previous version's pages: while that version's helper lives (`alive`) and
+/// not every visible page of the new version has a bitmap yet (no visible pages = not reported yet).
+fn keeps_previous(alive: bool, visible: &[usize], arrived: impl Fn(usize) -> bool) -> bool {
+    alive && (visible.is_empty() || !visible.iter().all(|&page| arrived(page)))
+}
+
 /// The source text of text or markdown content.
 fn source_text(content: &Content) -> Option<&str> {
     match content {
@@ -570,6 +576,10 @@ impl WorkspaceView {
         let mut wants: Vec<(u64, Vec<PdfWant>)> = Vec::new();
         for leaf in tab.root.leaves() {
             let Some(slot) = self.previews.get(&leaf) else { continue };
+            // A host card covers the pane: nothing to render.
+            if self.workspace.leaves.get(&leaf).is_some_and(|entry| self.host_card(&entry.host).is_some()) {
+                continue;
+            }
             let Some((file, id)) = self.active_file(leaf, cx) else { continue };
             let want = slot.view.read(cx).pdf_want(Some(&id)).cloned().unwrap_or_default();
             let shown = match self.decoded.get(&file) {
@@ -588,7 +598,8 @@ impl WorkspaceView {
         wants.into_iter().map(|(key, wants)| (key, merge_wants(&wants))).collect()
     }
 
-    /// Show the renderer every PDF on screen; whether there is any.
+    /// Show the renderer every PDF on screen, and stop drawing a previous version once it is no longer needed
+    /// (`keeps_previous`); whether any PDF is on screen.
     fn show_pdfs(&mut self, cx: &App) -> bool {
         let now = Instant::now();
         let shown = self.pdfs_on_screen(cx);
@@ -597,6 +608,15 @@ impl WorkspaceView {
                 self.pdf.show(*key, bytes.clone(), want.wanted.clone(), want.visible, want.width_px, now);
             }
         }
+        let (pdf, decoded) = (&self.pdf, &self.decoded);
+        self.pdf_previous.retain(|file, previous| {
+            let Some(Content::Pdf { key, .. }) = decoded.get(file) else { return pdf.status(*previous).is_some() };
+            let visible = shown
+                .iter()
+                .find(|(shown, _)| shown == key)
+                .map_or(&[][..], |(_, want)| &want.wanted[..want.visible.min(want.wanted.len())]);
+            keeps_previous(pdf.status(*previous).is_some(), visible, |page| pdf.any_image(*key, page, 0).is_some())
+        });
         !shown.is_empty()
     }
 
@@ -605,6 +625,7 @@ impl WorkspaceView {
     fn prune_pdfs(&mut self, cx: &App) {
         let active = self.active_keys(cx);
         self.pdf_latest.retain(|file, _| active.contains(file));
+        self.pdf_previous.retain(|file, _| active.contains(file));
         let drawn = self.decoded.values().filter_map(|content| match content {
             Content::Pdf { key, .. } => Some(*key),
             _ => None,
@@ -683,6 +704,12 @@ impl WorkspaceView {
             });
             let files: Vec<FileKey> = loading.chain(drawing).cloned().collect();
             for file in files {
+                // A new version replacing a shown one: the old pages stay drawn until the new ones arrive.
+                if let (Content::Pdf { .. }, Some(Content::Pdf { key: old, .. })) = (&content, self.decoded.get(&file))
+                    && *old != key
+                {
+                    self.pdf_previous.insert(file.clone(), *old);
+                }
                 self.decoded.insert(file, content.clone());
             }
         }
@@ -1229,13 +1256,24 @@ impl WorkspaceView {
                 .collect(),
             _ => HashMap::new(),
         };
+        let previous = match (&host, file) {
+            (Some(host), Some(file)) => {
+                self.pdf_previous.get(&FileKey { host: host.clone(), path: file.path.clone() }).copied()
+            }
+            _ => None,
+        };
         let (pdf_pages, pdf_failed) = match (&content, self.previews.get(&leaf).map(|slot| slot.view.read(cx))) {
             (Content::Pdf { key, .. }, Some(view)) => match view.pdf_want(active.as_deref()) {
                 Some(want) => (
                     page_bitmaps(
                         want,
                         |page, width| self.pdf.page_image(*key, page, width),
-                        |page, width| self.pdf.any_image(*key, page, width),
+                        // Then the previous version's page, while a reload's own pages render.
+                        |page, width| {
+                            self.pdf
+                                .any_image(*key, page, width)
+                                .or_else(|| previous.and_then(|previous| self.pdf.any_image(previous, page, width)))
+                        },
                     ),
                     want.wanted
                         .iter()
@@ -1590,6 +1628,15 @@ mod tests {
         assert_eq!(picked.get(&1), Some(&(1, 800)), "else the old width, drawn stretched");
         assert_eq!(picked.get(&2), None, "else nothing: a blank page");
         assert_eq!(picked.len(), 2);
+    }
+
+    #[test]
+    fn previous_version_stays_until_the_visible_pages_arrive() {
+        let arrived = |page: usize| page < 2;
+        assert!(keeps_previous(true, &[1, 2], arrived), "page 2 has not arrived");
+        assert!(!keeps_previous(true, &[0, 1], arrived), "every visible page arrived");
+        assert!(keeps_previous(true, &[], arrived), "nothing reported yet");
+        assert!(!keeps_previous(false, &[1, 2], arrived), "the old helper ended");
     }
 
     #[test]

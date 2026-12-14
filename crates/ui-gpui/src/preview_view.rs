@@ -478,6 +478,13 @@ fn step_zoom(zoom: u16, steps: i32) -> u16 {
     (0..steps.unsigned_abs()).fold(zoom, |zoom, _| zoom_step(zoom, steps > 0))
 }
 
+/// The zoom a newly shown tab starts at: the one it had while open, else 100 %. Zooms of tabs no longer open are
+/// forgotten first, so a closed and reopened file starts at 100 % too.
+fn kept_zoom(zooms: &mut HashMap<String, u16>, tabs: &[PreviewTab], active: Option<&str>) -> u16 {
+    zooms.retain(|id, _| tabs.iter().any(|tab| &tab.id == id));
+    active.and_then(|id| zooms.get(id)).copied().unwrap_or(100)
+}
+
 /// The full width of a PDF column: the pages plus a gap on each side.
 fn column_width(layout: &PdfLayout) -> f32 {
     layout.content_width + 2.0 * layout.gap
@@ -654,6 +661,8 @@ pub(crate) struct PreviewView {
     images_in_view: Vec<PathBuf>,
     /// The PDF body's zoom, scroll and last report.
     pdf: PdfState,
+    /// The zoom last set on each open tab's PDF, by tab id (memory only).
+    pdf_zooms: HashMap<String, u16>,
 }
 
 /// Whether `ch` is zero width and belongs to the character before it: combining marks (accents, Hebrew and Arabic
@@ -792,6 +801,7 @@ impl PreviewView {
             md_width: 0.0,
             images_in_view: Vec::new(),
             pdf: PdfState::new(),
+            pdf_zooms: HashMap::new(),
         }
     }
 
@@ -811,6 +821,7 @@ impl PreviewView {
             self.md_doc = None;
             self.copied = None;
             self.pdf = PdfState::new();
+            self.pdf.zoom = kept_zoom(&mut self.pdf_zooms, &model.tabs, model.active.as_deref());
         }
         if let Content::Pdf { key, .. } = &model.content {
             // A new version of the same file (a live reload) keeps the place by page and offset in it.
@@ -1245,8 +1256,8 @@ impl PreviewView {
         match self.bar_target()? {
             BarTarget::Markdown => Extent::of_list(&self.md_list),
             BarTarget::Text => Extent::of(&self.scroll),
-            BarTarget::Closed => Extent::of_handle(&self.closed_scroll),
-            BarTarget::Pdf => Extent::of_handle(&self.pdf.scroll),
+            BarTarget::Closed => Extent::of_handle(&self.closed_scroll, false),
+            BarTarget::Pdf => Extent::of_handle(&self.pdf.scroll, true),
         }
         .map(|extent| Extent { shared_corner: false, ..extent })
     }
@@ -2394,9 +2405,10 @@ impl PreviewView {
 }
 
 impl PreviewView {
-    /// The PDF pages this view wants rendered, as last reported with `PdfInView`.
-    pub(crate) fn pdf_want(&self) -> Option<&PdfWant> {
-        self.pdf.reported.as_ref()
+    /// The PDF pages this view wants rendered for tab `active`, as last reported with `PdfInView`; `None` when the
+    /// view shows another tab (a model built for a newly shown file must not use the last file's pages).
+    pub(crate) fn pdf_want(&self, active: Option<&str>) -> Option<&PdfWant> {
+        self.pdf.reported.as_ref().filter(|_| self.model.active.as_deref() == active)
     }
 
     /// Lay the PDF column out for the viewport measured last, and scroll to a reload's anchor.
@@ -2460,6 +2472,9 @@ impl PreviewView {
             self.pdf.layout = Some(new);
         }
         self.pdf.zoom = zoom;
+        if let Some(id) = &self.model.active {
+            self.pdf_zooms.insert(id.clone(), zoom);
+        }
         cx.notify();
     }
 
@@ -2761,6 +2776,28 @@ mod tests {
         assert!(report_want(&mut last, wider.clone()));
         assert!(report_want(&mut last, PdfWant { wanted: vec![1, 2, 3, 4, 0], visible: 2, ..wider }));
         assert_eq!(last.map(|want| want.visible), Some(2));
+    }
+
+    #[test]
+    fn zoom_is_kept_per_open_tab() {
+        let tab = |id: &str| PreviewTab {
+            id: id.into(),
+            name: format!("{id}.pdf"),
+            path: format!("/r/{id}.pdf").into(),
+            caption: None,
+            unseen: false,
+            sent_ms: 1,
+        };
+        let mut zooms = HashMap::new();
+        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("a")), 100, "a new file starts at 100 %");
+        zooms.insert("a".to_string(), 250);
+        // A -> B -> A: B starts at 100 %, A gets its zoom back.
+        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("b")), 100);
+        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("a")), 250);
+        // A closed, then reopened: forgotten.
+        assert_eq!(kept_zoom(&mut zooms, &[tab("b")], Some("b")), 100);
+        assert_eq!(kept_zoom(&mut zooms, &[tab("a"), tab("b")], Some("a")), 100);
+        assert!(zooms.is_empty());
     }
 
     #[test]

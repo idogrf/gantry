@@ -222,9 +222,7 @@ pub(crate) enum RendererEvent {
     Loaded(u64, Vec<(f32, f32)>),
     /// The file will not be shown (a helper that crashed on every try is `Broken` with a reason).
     LoadFailed(u64, LoadFailure),
-    /// A page arrived: (file, page, width in pixels, image). The workspace takes the pages from the getters and only
-    /// keeps the image to free its atlas tile later; the tests read the rest.
-    #[allow(dead_code)]
+    /// A page arrived: (file, page, width in pixels, image).
     Page(u64, usize, u32, Arc<RenderImage>),
     /// A page could not be rendered at that width.
     PageFailed(u64, usize, u32),

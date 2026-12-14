@@ -225,6 +225,26 @@ fn failure_card(failure: LoadFailure) -> Content {
     }
 }
 
+/// One wish for a PDF version shown in several panes: every pane's visible pages first (in pane order, each once),
+/// then their look-ahead pages, at the widest width asked.
+fn merge_wants(wants: &[PdfWant]) -> PdfWant {
+    let mut wanted: Vec<usize> = Vec::new();
+    let visible_pages = wants.iter().flat_map(|want| &want.wanted[..want.visible.min(want.wanted.len())]);
+    for &page in visible_pages {
+        if !wanted.contains(&page) {
+            wanted.push(page);
+        }
+    }
+    let visible = wanted.len();
+    let ahead = wants.iter().flat_map(|want| &want.wanted[want.visible.min(want.wanted.len())..]);
+    for &page in ahead {
+        if !wanted.contains(&page) {
+            wanted.push(page);
+        }
+    }
+    PdfWant { wanted, visible, width_px: wants.iter().map(|want| want.width_px).max().unwrap_or(0) }
+}
+
 /// The bitmap to draw for each wanted page: the one at the wanted width (`exact`), else the closest width held
 /// (`any`, drawn stretched until the right one arrives), else none.
 fn page_bitmaps<T>(
@@ -547,22 +567,25 @@ impl WorkspaceView {
     /// visible tab (focused window or not). Each pane's shown version and, while a reload loads, the newer one.
     fn pdfs_on_screen(&self, cx: &App) -> Vec<(u64, PdfWant)> {
         let Some(tab) = self.workspace.active_tab().filter(|tab| !tab.settings) else { return Vec::new() };
-        let mut out: Vec<(u64, PdfWant)> = Vec::new();
+        let mut wants: Vec<(u64, Vec<PdfWant>)> = Vec::new();
         for leaf in tab.root.leaves() {
             let Some(slot) = self.previews.get(&leaf) else { continue };
-            let Some((file, _)) = self.active_file(leaf, cx) else { continue };
-            let want = slot.view.read(cx).pdf_want().cloned().unwrap_or_default();
+            let Some((file, id)) = self.active_file(leaf, cx) else { continue };
+            let want = slot.view.read(cx).pdf_want(Some(&id)).cloned().unwrap_or_default();
             let shown = match self.decoded.get(&file) {
                 Some(Content::Pdf { key, .. }) => Some(*key),
                 _ => None,
             };
-            for key in shown.into_iter().chain(self.pdf_latest.get(&file).copied()) {
-                if !out.iter().any(|(listed, _)| *listed == key) {
-                    out.push((key, want.clone()));
+            let mut keys: Vec<u64> = shown.into_iter().chain(self.pdf_latest.get(&file).copied()).collect();
+            keys.dedup();
+            for key in keys {
+                match wants.iter_mut().find(|(listed, _)| *listed == key) {
+                    Some((_, listed)) => listed.push(want.clone()),
+                    None => wants.push((key, vec![want.clone()])),
                 }
             }
         }
-        out
+        wants.into_iter().map(|(key, wants)| (key, merge_wants(&wants))).collect()
     }
 
     /// Show the renderer every PDF on screen; whether there is any.
@@ -642,7 +665,8 @@ impl WorkspaceView {
                 RendererEvent::Loaded(key, sizes) => (key, Content::Pdf { key, pages: sizes.into() }),
                 RendererEvent::LoadFailed(key, failure) => (key, failure_card(failure)),
                 RendererEvent::WrongBuild(key) => (key, Content::PdfCard { title: PDF_WRONG_BUILD, detail: None }),
-                RendererEvent::Page(.., image) => {
+                RendererEvent::Page(key, page, width_px, image) => {
+                    tracing::trace!(key, page, width_px, "a PDF page arrived");
                     self.pdf_drawn.push(image);
                     continue;
                 }
@@ -1190,7 +1214,8 @@ impl WorkspaceView {
                 let key = FileKey { host: host.clone(), path: file.path.clone() };
                 match self.decoded.get(&key) {
                     Some(content) => content.clone(),
-                    // Never-read types (HTML, a CSV) have no decoded entry: their card comes from the type alone.
+                    // Never-read types (HTML, and the types the pane does not preview) have no decoded entry: their
+                    // card comes from the type alone.
                     None => ready_content(&file.path),
                 }
             }
@@ -1205,7 +1230,7 @@ impl WorkspaceView {
             _ => HashMap::new(),
         };
         let (pdf_pages, pdf_failed) = match (&content, self.previews.get(&leaf).map(|slot| slot.view.read(cx))) {
-            (Content::Pdf { key, .. }, Some(view)) => match view.pdf_want() {
+            (Content::Pdf { key, .. }, Some(view)) => match view.pdf_want(active.as_deref()) {
                 Some(want) => (
                     page_bitmaps(
                         want,
@@ -1537,6 +1562,20 @@ mod tests {
             pdf_pages: HashMap::new(),
             pdf_failed: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn two_panes_on_one_pdf_merge_their_wants() {
+        let top = PdfWant { wanted: vec![0, 1, 2, 3, 4], visible: 2, width_px: 800 };
+        let further = PdfWant { wanted: vec![7, 8, 9, 10, 6], visible: 2, width_px: 1200 };
+        let overlapping = PdfWant { wanted: vec![1, 2, 3], visible: 2, width_px: 600 };
+        let merged = merge_wants(&[top.clone(), further, overlapping]);
+        // Every pane's visible pages first, each once, then the look-ahead; the widest width.
+        assert_eq!(merged.wanted, [0, 1, 7, 8, 2, 3, 4, 9, 10, 6]);
+        assert_eq!(merged.visible, 5);
+        assert_eq!(merged.width_px, 1200);
+        assert_eq!(merge_wants(std::slice::from_ref(&top)), top, "one pane is its own wish");
+        assert_eq!(merge_wants(&[]), PdfWant::default());
     }
 
     #[test]

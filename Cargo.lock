@@ -2355,6 +2355,7 @@ dependencies = [
  "app-core",
  "async-channel",
  "daemon",
+ "preview-doc",
  "protocol",
  "tempfile",
  "tokio",
@@ -5142,6 +5143,8 @@ dependencies = [
  "app-core",
  "comrak",
  "hayro",
+ "protocol",
+ "rustix",
  "syntect",
 ]
 

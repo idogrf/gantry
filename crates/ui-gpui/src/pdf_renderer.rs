@@ -257,6 +257,8 @@ struct File {
     /// The live helper and its generation.
     live: Option<(u64, Box<dyn HelperIo>)>,
     last_shown: Instant,
+    /// The tick round of the last `show`.
+    shown_round: u64,
     /// The wanted pages as the view asked, the first `visible` of them on screen.
     wanted: Vec<usize>,
     visible: usize,
@@ -298,9 +300,15 @@ fn report_loss(key: u64, file: &mut File, events: &mut Vec<RendererEvent>) {
         let reason = if file.spawn_failed { NOT_STARTED } else { CRASHED };
         let failure = LoadFailure::Broken(reason.into());
         file.ended = Some(FileStatus::Failed(failure.clone()));
+        file.planned.clear();
         file.kill();
         events.push(RendererEvent::LoadFailed(key, failure));
     }
+}
+
+/// Whether `file` holds cache room: not ended, and shown since the tick before last (`round` is the tick count).
+fn holds(file: &File, round: u64) -> bool {
+    file.ended.is_none() && file.shown_round + 1 >= round
 }
 
 /// The bytes a page bitmap will take at `width_px`, from its size in points (0 while the sizes are unknown).
@@ -322,6 +330,8 @@ pub(crate) struct PdfRenderers {
     tx: async_channel::Sender<HelperMsg>,
     rx: async_channel::Receiver<HelperMsg>,
     next_generation: u64,
+    /// Counts the calls of [`PdfRenderers::tick`].
+    round: u64,
 }
 
 impl PdfRenderers {
@@ -343,6 +353,7 @@ impl PdfRenderers {
             tx,
             rx,
             next_generation: 1,
+            round: 0,
         }
     }
 
@@ -357,7 +368,8 @@ impl PdfRenderers {
     }
 
     /// The file `key` is on screen at `now`: its bytes, the wanted pages in order (the first `visible` of them on
-    /// screen) and the render width. Starts nothing: call [`PdfRenderers::tick`] after it.
+    /// screen) and the render width. Starts nothing: call [`PdfRenderers::tick`] after it. Call it for every PDF on
+    /// screen between two ticks: a file not shown since the tick before last stops holding cache room.
     pub(crate) fn show(
         &mut self,
         key: u64,
@@ -372,6 +384,7 @@ impl PdfRenderers {
             bytes,
             live: None,
             last_shown: now,
+            shown_round: 0,
             wanted: Vec::new(),
             visible: 0,
             width_px: 0,
@@ -382,6 +395,7 @@ impl PdfRenderers {
             ended: None,
         });
         file.last_shown = now;
+        file.shown_round = self.round;
         file.visible = visible.min(wanted.len());
         file.wanted = wanted;
         file.width_px = width_px;
@@ -393,6 +407,9 @@ impl PdfRenderers {
 
     /// Run the watchdog, end helpers off screen for [`IDLE_END`] and issue what each queue asks for.
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<RendererEvent> {
+        self.round += 1;
+        // Files that left the screen give up their planned pages (and stop asking for them).
+        self.plan_all();
         let idle: Vec<u64> = self
             .files
             .iter()
@@ -426,6 +443,7 @@ impl PdfRenderers {
                 } else {
                     file.kill();
                     file.ended = Some(FileStatus::WrongBuild);
+                    file.planned.clear();
                     events.push(RendererEvent::WrongBuild(key));
                 }
             }
@@ -442,6 +460,7 @@ impl PdfRenderers {
                 });
                 file.kill();
                 file.ended = Some(FileStatus::Failed(failure.clone()));
+                file.planned.clear();
                 events.push(RendererEvent::LoadFailed(key, failure));
             }
             Incoming::Page { id, image, bytes } => {
@@ -522,12 +541,20 @@ impl PdfRenderers {
     }
 
     /// Give the queue of `key` its wanted pages, the look-ahead cut from the far end when the cache cannot hold it
-    /// beside every other file's planned pages and the old-width images kept for visible pages.
+    /// beside every other on-screen file's planned pages and the old-width images kept for visible pages. A file off
+    /// screen or ended plans nothing.
     fn plan(&mut self, key: u64) {
+        let round = self.round;
+        let Some(file) = self.files.get_mut(&key) else { return };
+        if !holds(file, round) {
+            file.planned.clear();
+            file.jobs.set_wanted(Vec::new(), file.width_px);
+            return;
+        }
         let mut keys = self.stale_visible();
         // Other files' planned pages are held: the cached ones by `fits`, the rest by their estimate.
         let mut extra = 0;
-        for (&other, file) in self.files.iter().filter(|(other, _)| **other != key) {
+        for (&other, file) in self.files.iter().filter(|(other, file)| **other != key && holds(file, round)) {
             for &page in &file.planned {
                 let page_key = (other, page, file.width_px);
                 if !self.cache.contains(&page_key) {
@@ -568,7 +595,7 @@ impl PdfRenderers {
     /// zoom never shows a blank page.
     fn stale_visible(&self) -> Vec<PageKey> {
         let mut keys = Vec::new();
-        for (&key, file) in &self.files {
+        for (&key, file) in self.files.iter().filter(|(_, file)| holds(file, self.round)) {
             for &page in &file.wanted[..file.visible] {
                 if !self.images.contains_key(&(key, page, file.width_px)) {
                     keys.extend(self.images.keys().filter(|k| k.0 == key && k.1 == page).copied());
@@ -581,7 +608,7 @@ impl PdfRenderers {
     /// What eviction may not drop: every file's planned pages and the old-width images of visible pages.
     fn protected(&self) -> Vec<PageKey> {
         let mut keys = self.stale_visible();
-        for (&key, file) in &self.files {
+        for (&key, file) in self.files.iter().filter(|(_, file)| holds(file, self.round)) {
             keys.extend(file.planned.iter().map(|&page| (key, page, file.width_px)));
         }
         keys
@@ -725,8 +752,11 @@ mod tests {
         let t0 = Instant::now();
         let (mut renderers, log) = setup();
         let first = ready(&mut renderers, &log, t0);
-        assert!(renderers.tick(t0 + Duration::from_secs(9)).is_empty());
+        let t9 = t0 + Duration::from_secs(9);
+        renderers.show(KEY, bytes(), vec![0, 1], 2, W, t9);
+        assert!(renderers.tick(t9).is_empty());
         assert!(log.borrow().killed.is_empty());
+        renderers.show(KEY, bytes(), vec![0, 1], 2, W, t0 + Duration::from_secs(10));
         let events = renderers.tick(t0 + Duration::from_secs(10));
         assert!(matches!(events.as_slice(), [RendererEvent::PageFailed(KEY, 0, W)]));
         assert!(renderers.page_failed(KEY, 0, W));
@@ -879,13 +909,13 @@ mod tests {
         pending.len()
     }
 
-    /// Bring every spawned helper to Ready with `pages` pages.
+    /// Bring every spawned helper to Ready with `pages` square pages.
     fn load_all(renderers: &mut PdfRenderers, log: &Rc<RefCell<Log>>, pages: usize, t0: Instant) {
         let generations = log.borrow().spawned.clone();
         for generation in generations {
             let key = log.borrow().files[&generation];
             renderers.handle(HelperMsg { key, generation, incoming: hello() }, t0);
-            let sizes = vec![(612.0, 792.0); pages];
+            let sizes = vec![(100.0, 100.0); pages];
             renderers.handle(HelperMsg { key, generation, incoming: Incoming::Loaded(sizes) }, t0);
         }
     }
@@ -894,31 +924,52 @@ mod tests {
     fn two_files_do_not_evict_each_other() {
         let t0 = Instant::now();
         let (mut renderers, log) = setup();
-        // 64 MB a page: the two files' visible pages fill the 256 MiB cache, look-ahead does not fit beside them.
-        let width = 4000;
-        let big = MAX_PAGE_PIXELS * 4;
-        let show = |renderers: &mut PdfRenderers| {
-            for key in [1, 2] {
+        // 49 MB a square page: the two files' 4 visible pages and one look-ahead page fit in 256 MiB, two do not.
+        let width = 3500;
+        let page_bytes = u64::from(width) * u64::from(width) * 4;
+        assert!(5 * page_bytes <= CACHE_BYTES && 6 * page_bytes > CACHE_BYTES);
+        let show = |renderers: &mut PdfRenderers, keys: &[u64]| {
+            for &key in keys {
                 renderers.show(key, bytes(), vec![0, 1, 2, 3, 4, 5], 2, width, t0);
             }
         };
-        show(&mut renderers);
+        show(&mut renderers, &[1, 2]);
         renderers.tick(t0);
         load_all(&mut renderers, &log, 8, t0);
         let mut answered = 0;
         let mut renders = 0;
         for _ in 0..50 {
-            renders += answer_renders(&mut renderers, &log, &mut answered, big);
-            show(&mut renderers);
+            renders += answer_renders(&mut renderers, &log, &mut answered, page_bytes);
+            show(&mut renderers, &[1, 2]);
             renderers.tick(t0);
         }
         assert_eq!(answered, log.borrow().sent.len(), "still rendering after 50 rounds");
-        assert!(renders <= 6, "{renders} renders");
+        // 4 visible pages and exactly 1 look-ahead page (the first file's, planned first).
+        assert_eq!(renders, 5);
         for key in [1, 2] {
             for page in [0, 1] {
                 assert!(renderers.page_image(key, page, width).is_some());
             }
         }
+        // The look-ahead page went to whichever file loaded first.
+        let ahead = |renderers: &PdfRenderers, page| {
+            [1, 2].iter().filter(|&&key| renderers.page_image(key, page, width).is_some()).count()
+        };
+        assert_eq!((ahead(&renderers, 2), ahead(&renderers, 3)), (1, 0));
+        let second_had_one = renderers.page_image(2, 2, width).is_some();
+        // File 1 leaves the screen: from the second tick on it holds no room, and file 2's look-ahead grows.
+        for _ in 0..10 {
+            renders += answer_renders(&mut renderers, &log, &mut answered, page_bytes);
+            show(&mut renderers, &[2]);
+            renderers.tick(t0);
+        }
+        assert_eq!(answered, log.borrow().sent.len());
+        // File 2 now has pages 0-4 (5 pages fit alone): 2 or 3 more renders.
+        assert_eq!(renders, if second_had_one { 7 } else { 8 });
+        for page in 2..5 {
+            assert!(renderers.page_image(2, page, width).is_some());
+        }
+        assert!(renderers.page_image(2, 5, width).is_none());
     }
 
     #[test]
@@ -937,6 +988,7 @@ mod tests {
         assert!(Arc::ptr_eq(&renderers.any_image(KEY, 0, W + 10).unwrap(), &old));
         assert!(Arc::ptr_eq(&renderers.any_image(KEY, 0, 2 * W - 10).unwrap(), &new));
         // Another file fills the cache: page 1's old image stays, page 0's (replaced) goes.
+        renderers.show(KEY, bytes(), vec![0, 1], 2, 2 * W, t0);
         renderers.show(2, bytes(), vec![0], 1, W, t0);
         renderers.tick(t0);
         let other = *log.borrow().spawned.last().unwrap();

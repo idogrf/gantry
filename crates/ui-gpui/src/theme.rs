@@ -17,7 +17,7 @@ use gpui::{
 
 use preview_doc::highlight::Token;
 
-use crate::assets::{CONTAINER_ICON, PIN_ICON, SSH_ICON};
+use crate::assets::{CONTAINER_ICON, GLOBE_ICON, PIN_ICON, SSH_ICON};
 
 /// The colors and sizes views draw with, a GPUI global replaced whenever the settings change.
 #[derive(Clone)]
@@ -140,6 +140,11 @@ pub(crate) fn container_icon(ink: u32, theme: &Theme) -> Svg {
 /// The SSH host icon, in `ink` (slightly softened). Marks a session that runs on another machine.
 pub(crate) fn ssh_icon(ink: u32, theme: &Theme) -> Svg {
     svg().path(SSH_ICON).flex_none().size(theme.ui(14.)).text_color(rgba((ink << 8) | 0xd9))
+}
+
+/// The Chrome icon (a globe), in `ink` (slightly softened). Marks a session that runs with Claude in Chrome.
+pub(crate) fn globe_icon(ink: u32, theme: &Theme) -> Svg {
+    svg().path(GLOBE_ICON).flex_none().size(theme.ui(14.)).text_color(rgba((ink << 8) | 0xd9))
 }
 
 /// The pin of a row marked unread, in `dot`.

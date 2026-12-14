@@ -264,6 +264,19 @@ mod tests {
     }
 
     #[test]
+    fn chrome_sessions_round_trip_and_absent_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let mut workspace = sample();
+        save(&path, &workspace).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("chrome_sessions"));
+        workspace.set_chrome("s1", true);
+        save(&path, &workspace).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("chrome_sessions"));
+        assert_eq!(load(&path).unwrap(), Some(workspace));
+    }
+
+    #[test]
     fn a_preview_leaf_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.json");

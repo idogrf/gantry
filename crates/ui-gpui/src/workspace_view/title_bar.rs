@@ -19,8 +19,8 @@ use crate::release_check::{self, CheckRow};
 use crate::self_update::UpdateRow;
 use crate::settings_store::SettingsStore;
 use crate::theme::{
-    RADIUS, RADIUS_SMALL, Theme, busy_bar, container_icon, dir_badge, pane_marker, pin_icon, ssh_icon, sweeping, theme,
-    working_sweep,
+    RADIUS, RADIUS_SMALL, Theme, busy_bar, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, ssh_icon,
+    sweeping, theme, working_sweep,
 };
 use crate::update_watch::{self};
 use crate::window_frame;
@@ -427,6 +427,7 @@ impl WorkspaceView {
         let unseen = self.unseen_of(leaf);
         let container = self.workspace.leaves.get(&leaf).is_some_and(|leaf| leaf.launch.container.is_some());
         let remote = self.workspace.leaves.get(&leaf).and_then(|leaf| leaf.host.remote_name().map(String::from));
+        let chrome = self.leaf_chrome(leaf);
         let dir = self.leaf_dir_badge(leaf, cx);
         let cwd = self.leaf_cwd(leaf, cx);
         let offline = self.leaf_offline(leaf);
@@ -444,6 +445,7 @@ impl WorkspaceView {
             host: remote.clone(),
             folder: cwd.as_deref().map(|cwd| display_path(cwd, std::env::home_dir().as_deref())),
             files: None,
+            chrome,
         };
         let marker = self.workspace.leaf_color(leaf).map(|tint| tint.value(theme.preset));
         let sidebar = self.sidebar.read(cx);
@@ -495,6 +497,7 @@ impl WorkspaceView {
                     .when_some(marker, |chip, color| chip.child(pane_marker(color, 7., &theme)))
                     .children(pin)
                     .child(div().min_w_0().truncate().child(title))
+                    .when(chrome, |chip| chip.child(globe_icon(ink, &theme)))
                     .when(container, |chip| chip.child(container_icon(ink, &theme)))
                     .when(remote.is_some(), |chip| chip.child(ssh_icon(ink, &theme)))
                     .children(dir.map(|badge| dir_badge(&badge, &theme)))

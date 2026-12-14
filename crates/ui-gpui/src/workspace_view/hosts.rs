@@ -521,7 +521,7 @@ impl WorkspaceView {
         self.forget_host_reads(host);
         self.take_overs.retain(|(taking, _), _| taking != host);
         let leaves = &self.workspace.leaves;
-        self.renames.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
+        self.restarts.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
         if self.search_answers.remove(host).is_some() {
             self.push_search_hits(cx);
             self.push_search_state(cx);
@@ -560,7 +560,7 @@ impl WorkspaceView {
         self.forget_host_reads(host);
         self.take_overs.retain(|(taking, _), _| taking != host);
         let leaves = &self.workspace.leaves;
-        self.renames.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
+        self.restarts.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
         for (id, leaf) in &self.workspace.leaves {
             if &leaf.host == host
                 && let Some(slot) = self.slots.get(id)
@@ -665,7 +665,7 @@ impl WorkspaceView {
         }
         self.take_overs.retain(|(taking, _), _| taking != host);
         let leaves = &self.workspace.leaves;
-        self.renames.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
+        self.restarts.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
         if self.search_answers.remove(host).is_some() {
             self.push_search_hits(cx);
             self.push_search_state(cx);
@@ -863,7 +863,7 @@ impl WorkspaceView {
         let Some(update) = self.host_update.remove(host) else { return };
         self.take_overs.retain(|(taking, _), _| taking != host);
         let leaves = &self.workspace.leaves;
-        self.renames.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
+        self.restarts.retain(|leaf, _| leaves.get(leaf).is_some_and(|entry| entry.host != *host));
         if self.search_answers.remove(host).is_some() {
             self.push_search_hits(cx);
             self.push_search_state(cx);

@@ -44,8 +44,8 @@ use crate::pane_drag::DraggedPane;
 use crate::preview_view::bidi_label;
 use crate::settings_store::{SettingsStore, dir_badge_for, shortcut_label};
 use crate::theme::{
-    RADIUS, RADIUS_TINY, Theme, UI_FONT, container_icon, dir_badge, group_tint, pane_marker, pill_sweep, pin_icon,
-    side_line, ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_TINY, Theme, UI_FONT, container_icon, dir_badge, globe_icon, group_tint, pane_marker, pill_sweep,
+    pin_icon, side_line, ssh_icon, sweeping, theme, working_sweep,
 };
 
 /// The width of the pill that shows a project's state, three dots wide.
@@ -221,6 +221,8 @@ pub struct SidebarView {
     /// Sessions with an alert the user has not seen.
     unseen: HashSet<String>,
     marked: HashSet<String>,
+    /// Sessions that run with Chrome (`Workspace.chrome_sessions`).
+    chrome: HashSet<String>,
     /// The Working glow runs: the setting is on and the window is active.
     animate: bool,
     /// Every row with no filter, every project expanded and no details: the order Ctrl+Tab and the title bar use.
@@ -299,6 +301,7 @@ impl SidebarView {
             details: None,
             unseen: HashSet::new(),
             marked: HashSet::new(),
+            chrome: HashSet::new(),
             animate: false,
             all_rows: Vec::new(),
             rows: Vec::new(),
@@ -377,6 +380,7 @@ impl SidebarView {
                 host: None,
                 folder: None,
                 files: None,
+                chrome: false,
             }))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SidebarEvent::New { claude: false })))
     }
@@ -691,6 +695,14 @@ impl SidebarView {
         if unseen != self.unseen || marked != self.marked {
             self.unseen = unseen;
             self.marked = marked;
+            self.rebuild(cx);
+        }
+    }
+
+    /// The sessions that run with Chrome; rebuilds only on change.
+    pub fn set_chrome(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
+        if sessions != self.chrome {
+            self.chrome = sessions;
             self.rebuild(cx);
         }
     }
@@ -1076,6 +1088,9 @@ impl SidebarView {
             .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
             .map(|pane| (pane.leaf, pane.color));
         context.working_on = self.marked_leaf(row);
+        context.chrome = menu_leaf
+            .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
+            .and_then(|pane| pane.session.as_ref().map(|session| (pane.leaf, self.chrome.contains(session))));
         let alone = |leaf: NodeId| self.panes.iter().find(|pane| pane.leaf == leaf).is_none_or(|pane| pane.alone);
         let items = match &row.kind {
             RowKind::Project { path, label, .. } => {
@@ -1962,8 +1977,10 @@ impl SidebarView {
                     host: session.host.remote_name().map(String::from),
                     folder: Some(display_path(&session.cwd, std::env::home_dir().as_deref())),
                     files,
+                    chrome: self.chrome.contains(&session.id),
                 };
                 let (container, remote) = (session.container.is_some(), !session.host.is_local());
+                let chrome = card.chrome;
                 let row_chip = file_chip
                     .filter(|_| close_slot_shown(amount))
                     .map(|leaf| file_chip_element(index, leaf, colors, &theme, cx));
@@ -1987,6 +2004,7 @@ impl SidebarView {
                                         }),
                                 )
                                 .children(hover)
+                                .when(chrome, |line| line.child(globe_icon(colors.ink, &theme)))
                                 .when(container, |line| line.child(container_icon(colors.ink, &theme)))
                                 .when(remote, |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .children(row_chip)
@@ -1997,6 +2015,7 @@ impl SidebarView {
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph(letter.into_any_element(), amount, &theme)).child(corner_marks(
                                 lead_mark(*tone, &colors, &theme),
+                                chrome,
                                 container,
                                 remote,
                                 colors.ink,
@@ -2016,6 +2035,7 @@ impl SidebarView {
                     host: entry.host.remote_name().map(String::from),
                     folder: Some(display_path(&entry.cwd, std::env::home_dir().as_deref())),
                     files: None,
+                    chrome: false,
                 }))
                 .child(
                     lined(pill(None))
@@ -2059,6 +2079,7 @@ impl SidebarView {
                             pill.child(tile_glyph(glyph, amount, &theme)).child(corner_marks(
                                 None,
                                 false,
+                                false,
                                 !entry.host.is_local(),
                                 theme.tokens.muted,
                                 amount,
@@ -2078,7 +2099,9 @@ impl SidebarView {
                     host: entry.host.remote_name().map(String::from),
                     folder: Some(display_path(&entry.cwd, std::env::home_dir().as_deref())),
                     files: None,
+                    chrome: entry.session.as_ref().is_some_and(|session| self.chrome.contains(session)),
                 };
+                let chrome = card.chrome;
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
@@ -2090,12 +2113,14 @@ impl SidebarView {
                                 .children(lead_mark(*tone, &colors, &theme))
                                 .child(title("New session".into()))
                                 .children(hover)
+                                .when(chrome, |line| line.child(globe_icon(colors.ink, &theme)))
                                 .when(!entry.host.is_local(), |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .children(project()),
                         )
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph("N".into_any_element(), amount, &theme)).child(corner_marks(
                                 lead_mark(*tone, &colors, &theme),
+                                chrome,
                                 false,
                                 !entry.host.is_local(),
                                 colors.ink,
@@ -2120,6 +2145,7 @@ impl SidebarView {
                         host: None,
                         folder: None,
                         files: None,
+                        chrome: false,
                     }))
                 })
                 .child(
@@ -2489,6 +2515,7 @@ impl Render for SidebarView {
                                 host: None,
                                 folder: None,
                                 files: None,
+                                chrome: false,
                             }))
                             .child(svg().path(LAYERS_ICON).size(theme.ui(18.)).text_color(rgb(theme.tokens.muted)))
                             .child(
@@ -2556,6 +2583,7 @@ impl Render for SidebarView {
                                         host: None,
                                         folder: None,
                                         files: None,
+                                        chrome: false,
                                     }))
                                 })
                                 .child("⚙")
@@ -2642,6 +2670,7 @@ impl Render for SidebarView {
                                         host: None,
                                         folder: None,
                                         files: None,
+                                        chrome: false,
                                     }))
                                 })
                                 .child("⎇")
@@ -2794,6 +2823,7 @@ impl Render for SidebarView {
                             host: None,
                             folder: None,
                             files: None,
+                            chrome: false,
                         }))
                     })
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenRecents))),
@@ -2845,6 +2875,7 @@ impl Render for SidebarView {
                                             host: None,
                                             folder: None,
                                             files: None,
+                                            chrome: false,
                                         }))
                                     })
                                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -2947,10 +2978,11 @@ fn ring_insets(inset: f32, boxed: bool, amount: f32) -> (f32, f32) {
     (lerp(7.0 + inset, compact, amount), lerp(17.0, compact, amount))
 }
 
-/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right, the container and SSH
-/// icons top left. They fade in with `amount`.
+/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right, the Chrome, container
+/// and SSH icons top left. They fade in with `amount`.
 fn corner_marks(
     lead: Option<gpui::Div>,
+    chrome: bool,
     container: bool,
     ssh: bool,
     ink: u32,
@@ -2973,6 +3005,7 @@ fn corner_marks(
                 .flex()
                 .flex_row()
                 .gap(px(2.))
+                .when(chrome, |icons| icons.child(globe_icon(ink, theme).size(theme.ui(10.))))
                 .when(container, |icons| icons.child(container_icon(ink, theme).size(theme.ui(10.))))
                 .when(ssh, |icons| icons.child(ssh_icon(ink, theme).size(theme.ui(10.)))),
         )

@@ -10,6 +10,9 @@ pub(crate) const CONTAINER_ICON: &str = "icons/container.svg";
 /// The SSH host icon (two stacked servers), drawn by `theme::ssh_icon`.
 pub(crate) const SSH_ICON: &str = "icons/ssh.svg";
 
+/// The Chrome session icon (a globe), drawn by `theme::globe_icon`.
+pub(crate) const GLOBE_ICON: &str = "icons/globe.svg";
+
 /// The folder browser's folder icon, drawn by `launcher_view`.
 pub(crate) const FOLDER_ICON: &str = "icons/folder.svg";
 
@@ -87,6 +90,7 @@ impl AssetSource for Assets {
         let bytes: Option<&'static [u8]> = match path {
             CONTAINER_ICON => Some(include_bytes!("../assets/icons/container.svg")),
             SSH_ICON => Some(include_bytes!("../assets/icons/ssh.svg")),
+            GLOBE_ICON => Some(include_bytes!("../assets/icons/globe.svg")),
             FOLDER_ICON => Some(include_bytes!("../assets/icons/folder.svg")),
             SPLIT_RIGHT_ICON => Some(include_bytes!("../assets/icons/split-right.svg")),
             SPLIT_DOWN_ICON => Some(include_bytes!("../assets/icons/split-down.svg")),
@@ -119,6 +123,7 @@ impl AssetSource for Assets {
         Ok(vec![
             CONTAINER_ICON.into(),
             SSH_ICON.into(),
+            GLOBE_ICON.into(),
             SPLIT_RIGHT_ICON.into(),
             SPLIT_DOWN_ICON.into(),
             CLOSE_ICON.into(),
@@ -159,6 +164,7 @@ mod tests {
             INFO_ICON,
             RESET_ICON,
             COPY_ICON,
+            GLOBE_ICON,
         ] {
             let bytes = Assets.load(icon).unwrap().expect("embedded");
             assert!(std::str::from_utf8(&bytes).unwrap().starts_with("<svg"), "{icon}");

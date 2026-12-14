@@ -1,5 +1,6 @@
 use super::{
-    DevContainerOpen, DialogAction, OpenDialog, OpenLauncher, OpenRecents, OpenSettings, RenameStage, WorkspaceView,
+    DevContainerOpen, DialogAction, OpenDialog, OpenLauncher, OpenRecents, OpenSettings, Restart, RestartStage,
+    WorkspaceView,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -300,7 +301,23 @@ impl WorkspaceView {
                     && let Some(client) = self.client(&key.host)
                 {
                     client.kill(key.pane);
-                    self.renames.insert(leaf, RenameStage::Stopping(name));
+                    self.restarts.insert(leaf, RestartStage::Stopping(Restart::Rename(name)));
+                }
+            }
+            DialogAction::ChromeRestart { leaf, on } => {
+                let entry = self.workspace.leaves.get(&leaf);
+                let (key, session) =
+                    (entry.and_then(|entry| entry.key()), entry.and_then(|entry| entry.session.clone()));
+                if index == 0
+                    && let (Some(key), Some(session)) = (key, session)
+                    && let Some(client) = self.client(&key.host)
+                {
+                    client.kill(key.pane);
+                    self.restarts.insert(leaf, RestartStage::Stopping(Restart::Chrome(on)));
+                    // Saved before the stop, so a quit before the exit still resumes it as asked.
+                    self.workspace.set_chrome(&session, on);
+                    self.save(cx);
+                    self.sync_panes(cx);
                 }
             }
             DialogAction::Pause { leaf } => {

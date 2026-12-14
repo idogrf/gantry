@@ -77,6 +77,7 @@ impl WorkspaceView {
                 host: None,
                 folder: None,
                 files: None,
+                chrome: false,
             }))
             .on_click(
                 cx.listener(|this, _, window, cx| {

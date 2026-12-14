@@ -25,8 +25,8 @@ use crate::launcher_view::{FolderRow, star};
 use crate::pane_drag::{DraggedFile, DraggedPane};
 use crate::settings_store::SettingsStore;
 use crate::theme::{
-    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, pane_marker, pin_icon, side_line, ssh_icon,
-    sweeping, theme, working_sweep,
+    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, side_line,
+    ssh_icon, sweeping, theme, working_sweep,
 };
 
 impl WorkspaceView {
@@ -56,8 +56,16 @@ impl WorkspaceView {
                 None => label.to_string(),
             };
             let title = if can_split { title } else { format!("{title} ({MAX_PANES_PER_TAB} panes max)") };
-            let card =
-                HoverCard { title, status: None, dir: None, container: false, host: None, folder: None, files: None };
+            let card = HoverCard {
+                title,
+                status: None,
+                dir: None,
+                container: false,
+                host: None,
+                folder: None,
+                files: None,
+                chrome: false,
+            };
             div()
                 .id((label, index))
                 .flex_none()
@@ -100,6 +108,7 @@ impl WorkspaceView {
             host: None,
             folder: None,
             files: None,
+            chrome: false,
         };
         let danger = theme.tokens.danger;
         div()
@@ -418,6 +427,7 @@ impl WorkspaceView {
                 let paused = self.workspace.is_paused(leaf);
                 let container = self.workspace.leaves.get(&leaf).is_some_and(|entry| entry.launch.container.is_some());
                 let host = self.workspace.leaves.get(&leaf).and_then(|leaf| leaf.host.remote_name().map(String::from));
+                let chrome = self.leaf_chrome(leaf);
                 let dir = self.leaf_dir_badge(leaf, cx);
                 let project = self.leaf_project_color(leaf, cx);
                 let marker = self.workspace.leaf_color(leaf).map(|tint| tint.value(theme.preset));
@@ -506,6 +516,7 @@ impl WorkspaceView {
                                                 paused,
                                                 animate,
                                                 container,
+                                                chrome,
                                                 host,
                                                 dir,
                                                 folder,
@@ -629,6 +640,7 @@ fn pane_header(
     paused: bool,
     animate: bool,
     container: bool,
+    chrome: bool,
     host: Option<String>,
     dir: Option<DirBadge>,
     folder: Option<String>,
@@ -651,6 +663,7 @@ fn pane_header(
         host: host.clone(),
         folder,
         files: None,
+        chrome,
     };
     div()
         .id(("pane-header", index))
@@ -682,6 +695,7 @@ fn pane_header(
         .child(div().flex_1().min_w_0().truncate().child(title))
         .children(items_button)
         .children(git_chip)
+        .when(chrome, |header| header.child(globe_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme)))
         .when(container, |header| {
             header.child(container_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme))
         })
@@ -711,7 +725,16 @@ pub(super) fn items_button_element(
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<Div> {
     let accent = theme.tokens.accent;
-    let card = HoverCard { title, status: None, dir: None, container: false, host: None, folder: None, files: None };
+    let card = HoverCard {
+        title,
+        status: None,
+        dir: None,
+        container: false,
+        host: None,
+        folder: None,
+        files: None,
+        chrome: false,
+    };
     let button = div()
         .id(id)
         .relative()

@@ -1136,6 +1136,7 @@ impl Render for TerminalView {
                             host: None,
                             folder: None,
                             files: None,
+                            chrome: false,
                         }))
                         .into_any_element(),
                     None => status.into_any_element(),

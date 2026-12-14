@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::context_menu;
 use crate::settings_store::SettingsStore;
-use crate::theme::{FadeKind, RADIUS_SMALL, UI_FONT, container_icon, dir_badge, fade_in, ssh_icon, theme};
+use crate::theme::{FadeKind, RADIUS_SMALL, UI_FONT, container_icon, dir_badge, fade_in, globe_icon, ssh_icon, theme};
 
 /// The mark before a title: tones without a fill need one (the fill already says the rest), and a row marked unread
 /// carries a pin so it is told apart from Done.
@@ -57,6 +57,8 @@ pub(crate) struct HoverCard {
     pub folder: Option<String>,
     /// The sent files line ("Files: 2 new, 3 in all"), under the status.
     pub files: Option<String>,
+    /// The session runs with Claude in Chrome.
+    pub chrome: bool,
 }
 
 /// The width of `text` on one line.
@@ -88,6 +90,7 @@ impl HoverCard {
             .cloned()
             .chain(self.files.iter().cloned())
             .chain(self.dir.iter().map(|badge| format!("Config: {}", badge.name)))
+            .chain(self.chrome.then(|| "Chrome: on".to_string()))
             .map(|text| (text, false))
             .chain(self.folder.iter().cloned().map(|text| (text, true)))
             .collect()
@@ -146,6 +149,16 @@ impl Render for HoverCard {
                     .child(ssh_icon(theme.tokens.text, &theme))
                     .child(format!("Host: {host}"))
             }))
+            .when(self.chrome, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(globe_icon(theme.tokens.text, &theme))
+                        .child("Chrome: on"),
+                )
+            })
             .children(
                 self.folder.clone().map(|folder| div().text_xs().text_color(rgb(theme.tokens.muted)).child(folder)),
             );
@@ -227,6 +240,14 @@ mod tests {
         assert_eq!(lead(Tone::Elsewhere), Lead::Arrow);
         assert_eq!(lead(Tone::Unread), Lead::Pin);
         assert_eq!(lead(Tone::Paused), Lead::Pause);
+    }
+
+    #[test]
+    fn a_chrome_session_has_a_chrome_line() {
+        let plain = HoverCard { title: "a".into(), ..HoverCard::default() };
+        let chrome = HoverCard { chrome: true, ..plain.clone() };
+        assert!(chrome.measured_lines().iter().any(|(text, _)| text == "Chrome: on"));
+        assert!(plain.measured_lines().iter().all(|(text, _)| !text.starts_with("Chrome")));
     }
 
     #[test]

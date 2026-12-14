@@ -88,6 +88,15 @@ impl WorkspaceView {
         dir_badge_for(cx.global::<SettingsStore>().settings(), path.as_deref(), &entry.host)
     }
 
+    /// Whether `leaf`'s current session runs with Chrome (its globe on the title-bar chip and pane header).
+    pub(super) fn leaf_chrome(&self, leaf: NodeId) -> bool {
+        self.workspace
+            .leaves
+            .get(&leaf)
+            .and_then(|leaf| leaf.session.as_deref())
+            .is_some_and(|session| self.workspace.has_chrome(session))
+    }
+
     /// Whether `leaf` runs on an SSH host that is not connected (it gets the Closed look).
     pub(super) fn leaf_offline(&self, leaf: NodeId) -> bool {
         self.workspace

@@ -77,6 +77,7 @@ impl WorkspaceView {
                 host: None,
                 folder: None,
                 files: None,
+                chrome: false,
             }))
             .on_click(
                 cx.listener(|this, _, window, cx| {
@@ -132,6 +133,8 @@ impl WorkspaceView {
                 let current = self.sidebar.read(cx).leaf_title(leaf).unwrap_or_default();
                 self.open_dialog(dialogs::rename_input(&current), DialogAction::RenameInput { leaf }, window, cx);
             }
+            MenuAction::RestartWithChrome(leaf) => self.confirm_chrome_restart(leaf, true, window, cx),
+            MenuAction::RestartWithoutChrome(leaf) => self.confirm_chrome_restart(leaf, false, window, cx),
             MenuAction::RenamePane(leaf) => {
                 let name = self.workspace.leaf_name(leaf).unwrap_or_default().to_string();
                 self.start_rename(RenameTarget::Pane(leaf), name, window, cx);
@@ -394,6 +397,12 @@ impl WorkspaceView {
         let busy = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()) == Some(&SessionStatus::Busy);
         let action = DialogAction::RenameSession { leaf, name: name.to_string() };
         self.open_dialog(dialogs::rename_session(busy), action, window, cx);
+    }
+
+    /// Ask before restarting `leaf`'s Claude session with Chrome (`on`) or without it.
+    fn confirm_chrome_restart(&mut self, leaf: NodeId, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()) == Some(&SessionStatus::Busy);
+        self.open_dialog(dialogs::chrome_restart(on, busy), DialogAction::ChromeRestart { leaf, on }, window, cx);
     }
 
     /// Ask before pausing `leaf`'s Claude session, which stops it and keeps the pane.

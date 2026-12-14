@@ -1,4 +1,4 @@
-use super::{DialogAction, RenameStage, WorkspaceView};
+use super::{DialogAction, Restart, RestartStage, WorkspaceView};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -53,11 +53,29 @@ impl WorkspaceView {
                         let paused = self.workspace.is_paused(leaf);
                         self.slots[&leaf].view.update(cx, |view, cx| view.ended(Some(*code), paused, cx));
                         self.save(cx);
-                        match self.renames.remove(&leaf) {
-                            Some(RenameStage::Stopping(name)) => self.restart_named(leaf, name, window, cx),
-                            Some(RenameStage::Started(at)) if *code != 0 && at.elapsed() < Duration::from_secs(3) => {
-                                let spec = dialogs::rename_failed(host.remote_name());
-                                self.open_dialog(spec, DialogAction::Ack, window, cx);
+                        match self.restarts.remove(&leaf) {
+                            Some(RestartStage::Stopping(restart)) => self.restart_leaf(leaf, restart, window, cx),
+                            Some(RestartStage::Started(at, restart))
+                                if *code != 0 && at.elapsed() < Duration::from_secs(3) =>
+                            {
+                                match restart {
+                                    Restart::Rename(_) => {
+                                        let spec = dialogs::rename_failed(host.remote_name());
+                                        self.open_dialog(spec, DialogAction::Ack, window, cx);
+                                    }
+                                    // Claude refused `--chrome`: the session goes back to plain resumes.
+                                    Restart::Chrome(true) => {
+                                        if let Some(session) = self.workspace.leaves[&leaf].session.clone()
+                                            && self.workspace.set_chrome(&session, false)
+                                        {
+                                            self.save(cx);
+                                            self.sync_panes(cx);
+                                        }
+                                        let spec = dialogs::chrome_failed(host.remote_name());
+                                        self.open_dialog(spec, DialogAction::Ack, window, cx);
+                                    }
+                                    Restart::Chrome(false) => {}
+                                }
                             }
                             _ => {}
                         }

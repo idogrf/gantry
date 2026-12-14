@@ -179,6 +179,14 @@ impl PaneLaunch {
         self
     }
 
+    /// This launch with `--chrome` added (once): Claude starts with Claude in Chrome turned on.
+    pub fn with_chrome(mut self) -> PaneLaunch {
+        if !self.args.iter().any(|arg| arg == "--chrome") {
+            self.args.push("--chrome".into());
+        }
+        self
+    }
+
     /// Claude Code resuming `session` in `cwd`, in the dev container serving `container` (`None` = this machine).
     pub fn resume(session: &str, cwd: PathBuf, container: Option<PathBuf>) -> PaneLaunch {
         PaneLaunch {
@@ -566,19 +574,23 @@ impl Leaf {
         }
     }
 
-    /// What restarting this stopped Claude leaf under `name` runs: its session resumed when it has a transcript
+    /// What restarting this stopped Claude leaf in place runs: its session resumed when it has a transcript
     /// (`known` has a title; a live session is listed from its pid file before that), else started afresh under the
-    /// same id, with `--name`.
-    pub fn rename_launch(
+    /// same id; with `--name` when `name` is given (a rename).
+    pub fn restart_launch(
         &self,
         known: Option<&SessionInfo>,
-        name: &str,
+        name: Option<&str>,
         dirs: &ClaudeDirs,
         daemon_dir: Option<&Path>,
     ) -> PaneLaunch {
         let resumable = known.is_some_and(|info| !info.title.is_empty());
         let session_dir = known.and_then(|info| info.claude_dir.as_deref());
-        self.rerun_resolved(resumable, session_dir, dirs, daemon_dir).with_name(name)
+        let launch = self.rerun_resolved(resumable, session_dir, dirs, daemon_dir);
+        match name {
+            Some(name) => launch.with_name(name),
+            None => launch,
+        }
     }
 
     /// Whether a rename can restart this leaf now. In a dev container, killing the pane ends `docker exec` before
@@ -732,6 +744,9 @@ pub struct Workspace {
     /// The Gantry project (display name) each session was put in, kept for closed sessions and never pruned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_projects: BTreeMap<String, String>,
+    /// The Claude sessions restarted with Chrome: each launch of one adds `--chrome` (`spawn_launch`). Never pruned.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub chrome_sessions: BTreeSet<String>,
     /// The sent file ids each session's preview has shown, never pruned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sent_seen: BTreeMap<String, BTreeSet<String>>,
@@ -928,6 +943,24 @@ impl Workspace {
             }
             _ => false,
         }
+    }
+
+    /// Turn Chrome on or off for `session`'s later launches. True when it changed.
+    pub fn set_chrome(&mut self, session: &str, on: bool) -> bool {
+        if on { self.chrome_sessions.insert(session.to_string()) } else { self.chrome_sessions.remove(session) }
+    }
+
+    /// Whether `session` runs with Chrome.
+    pub fn has_chrome(&self, session: &str) -> bool {
+        self.chrome_sessions.contains(session)
+    }
+
+    /// What starting `leaf` sends: its launch, plus `--chrome` when it is a Claude launch of a Chrome session. The
+    /// flag is never stored in the leaf, so turning Chrome off needs no clean-up. `None` for an unknown leaf.
+    pub fn spawn_launch(&self, leaf: NodeId) -> Option<PaneLaunch> {
+        let launch = self.leaves.get(&leaf)?.launch.clone();
+        let chrome = launch.is_claude() && launch.session().is_some_and(|session| self.has_chrome(session));
+        Some(if chrome { launch.with_chrome() } else { launch })
     }
 
     /// Whether the pane is paused and its process is gone (a pane being stopped is still live).
@@ -3246,12 +3279,22 @@ mod tests {
     }
 
     #[test]
+    fn restart_launch_without_name_has_no_name_flag() {
+        let leaf = claude_leaf(Some("x"));
+        let dirs = ClaudeDirs::from_settings(&Settings::default(), Some(Path::new("/d/.claude")), None);
+        let titled = SessionInfo { title: "T".into(), ..session_info("x", SessionState::Managed { pane: 1 }) };
+        let args = leaf.restart_launch(Some(&titled), None, &dirs, Some(Path::new("/d/.claude"))).args;
+        assert!(!args.iter().any(|arg| arg == "--name"), "{args:?}");
+        assert_eq!(args[args.len() - 2..], ["--resume", "x"]);
+    }
+
+    #[test]
     fn a_rename_resumes_only_a_session_with_a_transcript() {
         let leaf = claude_leaf(Some("x"));
         let dirs = ClaudeDirs::from_settings(&Settings::default(), Some(Path::new("/d/.claude")), None);
         let daemon = Some(Path::new("/d/.claude"));
         let tail = |known: Option<&SessionInfo>| {
-            let args = leaf.rename_launch(known, "N", &dirs, daemon).args;
+            let args = leaf.restart_launch(known, Some("N"), &dirs, daemon).args;
             args[args.len() - 4..].to_vec()
         };
         let untitled = session_info("x", SessionState::Managed { pane: 1 });
@@ -3723,6 +3766,68 @@ mod tests {
         ws.set_unread(a, true);
         ws.set_paused(a, true);
         assert!(!ws.is_unread(a), "a paused pane has nothing new to read");
+    }
+
+    #[test]
+    fn with_chrome_adds_the_flag_once() {
+        let launch = PaneLaunch::resume("s", "/r".into(), None).with_chrome().with_chrome();
+        assert_eq!(launch.args, ["--resume", "s", "--chrome"]);
+    }
+
+    #[test]
+    fn spawn_launch_adds_chrome_for_listed_sessions() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(PaneLaunch::resume("s1", "/r".into(), None));
+        assert_eq!(ws.spawn_launch(a).unwrap().args, ["--resume", "s1"]);
+        ws.set_chrome("s1", true);
+        assert_eq!(ws.spawn_launch(a).unwrap().args, ["--resume", "s1", "--chrome"]);
+        assert_eq!(ws.leaves[&a].launch.args, ["--resume", "s1"], "never stored in the leaf");
+        assert_eq!(ws.spawn_launch(999), None);
+    }
+
+    #[test]
+    fn spawn_launch_covers_session_id_and_containers() {
+        let mut ws = workspace_on("i1");
+        let fresh =
+            PaneLaunch { args: vec!["--session-id".into(), "s2".into()], ..PaneLaunch::resume("x", "/r".into(), None) };
+        let a = ws.new_tab(fresh);
+        let b = ws.new_tab(PaneLaunch::resume("s3", "/r".into(), None).in_container(Some("/h".into())));
+        ws.set_chrome("s2", true);
+        ws.set_chrome("s3", true);
+        assert_eq!(ws.spawn_launch(a).unwrap().args.last().map(String::as_str), Some("--chrome"));
+        assert_eq!(ws.spawn_launch(b).unwrap().args.last().map(String::as_str), Some("--chrome"));
+    }
+
+    #[test]
+    fn spawn_launch_never_chrome_for_shells() {
+        let mut ws = workspace_on("i1");
+        let a = ws.new_tab(shell("/a"));
+        ws.leaves.get_mut(&a).unwrap().session = Some("s1".into());
+        ws.set_chrome("s1", true);
+        assert!(!ws.spawn_launch(a).unwrap().args.iter().any(|arg| arg == "--chrome"));
+    }
+
+    #[test]
+    fn spawn_launch_after_clear_drops_chrome() {
+        let mut ws = workspace_on("i1");
+        let fresh =
+            PaneLaunch { args: vec!["--session-id".into(), "A".into()], ..PaneLaunch::resume("x", "/r".into(), None) };
+        let a = ws.new_tab(fresh);
+        ws.set_chrome("A", true);
+        let leaf = ws.leaves.get_mut(&a).unwrap();
+        leaf.session = Some("B".into());
+        leaf.launch = leaf.rerun(true);
+        assert_eq!(ws.spawn_launch(a).unwrap().args, ["--resume", "B"]);
+    }
+
+    #[test]
+    fn set_chrome_reports_changes() {
+        let mut ws = workspace_on("i1");
+        assert!(ws.set_chrome("s", true));
+        assert!(!ws.set_chrome("s", true));
+        assert!(ws.has_chrome("s"));
+        assert!(ws.set_chrome("s", false));
+        assert!(!ws.has_chrome("s"));
     }
 
     #[test]

@@ -257,6 +257,30 @@ pub fn rename_failed(host: Option<&str>) -> DialogSpec {
     )
 }
 
+/// Restart a running Claude session with Chrome (`on`) or without it; `busy` = Claude is working on a turn.
+pub fn chrome_restart(on: bool, busy: bool) -> DialogSpec {
+    let mut detail = "Claude restarts in this pane and the conversation continues.".to_string();
+    if busy {
+        detail.push_str(" Claude is working; restarting stops it.");
+    }
+    spec(
+        format!("Restart this session {} Chrome?", if on { "with" } else { "without" }),
+        Some(detail),
+        Layout::Pills,
+        vec![choice("Restart", None, ChoiceStyle::Primary, true), choice("Cancel", None, ChoiceStyle::Cancel, false)],
+        1,
+    )
+}
+
+/// The Claude restarted with `--chrome` (on SSH host `host`, `None` = this machine) exited with an error at once.
+pub fn chrome_failed(host: Option<&str>) -> DialogSpec {
+    let claude = host.map_or_else(|| "Claude".to_string(), |host| format!("Claude on {host}"));
+    notice(
+        "Couldn't turn on Chrome",
+        &format!("{claude} may not support --chrome. Resume conversation continues it without Chrome."),
+    )
+}
+
 /// Close a tab with running processes.
 pub fn close_tab(running: usize) -> DialogSpec {
     spec(
@@ -562,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn chrome_restart_copy() {
+        assert_eq!(chrome_restart(true, false).title, "Restart this session with Chrome?");
+        let d = chrome_restart(false, false);
+        assert_eq!(d.title, "Restart this session without Chrome?");
+        assert_eq!(d.detail.as_deref(), Some("Claude restarts in this pane and the conversation continues."));
+        assert_eq!(labels(&d), ["Restart", "Cancel"]);
+        assert_eq!(styles(&d), [ChoiceStyle::Primary, ChoiceStyle::Cancel]);
+        assert_eq!((focus(&d), d.escape, d.layout), (0, 1, Layout::Pills), "Enter confirms, Esc cancels");
+        assert!(chrome_restart(true, true).detail.unwrap().ends_with(" Claude is working; restarting stops it."));
+        assert_eq!(chrome_failed(None).title, "Couldn't turn on Chrome");
+        assert_eq!(
+            chrome_failed(None).detail.as_deref(),
+            Some("Claude may not support --chrome. Resume conversation continues it without Chrome.")
+        );
+        assert_eq!(
+            chrome_failed(Some("box")).detail.as_deref(),
+            Some("Claude on box may not support --chrome. Resume conversation continues it without Chrome.")
+        );
+    }
+
+    #[test]
     fn rename_session_copy() {
         let d = rename_session(false);
         assert_eq!(d.title, "Rename and restart this session?");
@@ -722,6 +767,8 @@ mod tests {
             rename_session(true),
             rename_failed(None),
             rename_input("t"),
+            chrome_restart(true, true),
+            chrome_failed(None),
         ];
         for spec in &all {
             let focused: Vec<_> = spec.actions.iter().filter(|a| a.initial_focus).collect();

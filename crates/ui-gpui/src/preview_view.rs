@@ -1825,6 +1825,7 @@ impl PreviewView {
                     host: None,
                     folder: Some(tab.path.display().to_string()),
                     files: None,
+                    chrome: false,
                 };
                 // A tab of a following preview drags its file out (a copy: the tab stays).
                 let dragged = self.model.host.clone().zip(self.model.session.clone()).map(|(host, session)| {
@@ -2217,6 +2218,7 @@ fn plain_card(title: &str) -> HoverCard {
         host: None,
         folder: None,
         files: None,
+        chrome: false,
     }
 }
 

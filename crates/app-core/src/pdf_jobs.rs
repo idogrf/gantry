@@ -19,7 +19,8 @@ pub const LOAD_TRIES: u32 = 2;
 /// A key of the [`PageCache`]: (file key, page, width in pixels).
 pub type PageKey = (u64, usize, u32);
 
-/// Where a helper is in its life.
+/// Where a helper is in its life (tests).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Being started, or started and not asked to load the file yet.
@@ -118,7 +119,8 @@ impl Jobs {
         }
     }
 
-    /// The helper's state.
+    /// The helper's state (tests).
+    #[cfg(test)]
     pub fn state(&self) -> State {
         match self.phase {
             Phase::NeedSpawn | Phase::Spawned | Phase::NeedLoad => State::Starting,
@@ -283,7 +285,8 @@ impl PageCache {
         PageCache::default()
     }
 
-    /// Total bytes held.
+    /// Total bytes held (tests).
+    #[cfg(test)]
     pub fn total(&self) -> u64 {
         self.total
     }

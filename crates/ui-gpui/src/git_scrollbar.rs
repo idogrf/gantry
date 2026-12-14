@@ -69,17 +69,19 @@ impl Extent {
         })
     }
 
-    /// The extent of a plain scrolling element tracked by `handle`: only a vertical bar, outside the element.
+    /// The extent of a plain scrolling element tracked by `handle`, outside the element: a vertical bar, and a
+    /// horizontal one when it scrolls sideways.
     pub(crate) fn of_handle(handle: &ScrollHandle) -> Option<Extent> {
         let bounds = handle.bounds();
         if bounds.size.height <= px(0.) {
             return None;
         }
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let (max, offset) = (handle.max_offset(), handle.offset());
         Some(Extent {
             viewport: (width, height),
-            contents: (width, height + f32::from(handle.max_offset().y)),
-            offset: (0.0, -f32::from(handle.offset().y)),
+            contents: (width + f32::from(max.x), height + f32::from(max.y)),
+            offset: (-f32::from(offset.x), -f32::from(offset.y)),
             bounds,
             shared_corner: false,
         })

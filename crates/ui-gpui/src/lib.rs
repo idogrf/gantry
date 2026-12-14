@@ -16,7 +16,6 @@ mod hover_card;
 pub mod launcher_view;
 mod pane_drag;
 // Used by the preview pane (next change).
-#[allow(dead_code)]
 mod pdf_renderer;
 mod preview_dir;
 mod preview_markdown;

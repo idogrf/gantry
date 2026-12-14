@@ -7193,6 +7193,7 @@ dependencies = [
  "directories",
  "gpui",
  "gpui_platform",
+ "image",
  "notify",
  "notify-rust",
  "preview-doc",

@@ -12,3 +12,4 @@ workspace = true
 app-core.workspace = true
 comrak.workspace = true
 syntect.workspace = true
+hayro.workspace = true

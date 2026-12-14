@@ -24,6 +24,7 @@ tempfile = "3"
 app-core = { path = "crates/app-core" }
 preview-doc = { path = "crates/preview-doc" }
 comrak = { version = "0.59", default-features = false }
+hayro = "=0.10.0"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 protocol = { path = "crates/protocol" }
 serde = { version = "1", features = ["derive"] }

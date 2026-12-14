@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use crate::pdf::{Bitmap, LoadError, PdfDoc};
+use crate::pdf::{Bitmap, LoadError, MAX_PAGE_PIXELS, MAX_PAGE_SIDE, PdfDoc};
 
 /// The largest frame body accepted, in bytes.
 pub const MAX_FRAME: u32 = 600 * 1024 * 1024;
@@ -254,7 +254,11 @@ pub fn read_reply(r: &mut impl Read) -> io::Result<Option<Reply>> {
         4 => {
             let (id, width, height) = (f.u64()?, f.u32()?, f.u32()?);
             let rgba = f.rest().to_vec();
-            if (width as u64) * (height as u64) * 4 != rgba.len() as u64 {
+            let pixels = u64::from(width) * u64::from(height);
+            if width > MAX_PAGE_SIDE || height > MAX_PAGE_SIDE || pixels > MAX_PAGE_PIXELS {
+                return Err(bad("bitmap is larger than the helper may make"));
+            }
+            if pixels.checked_mul(4) != Some(rgba.len() as u64) {
                 return Err(bad("bitmap size does not match its pixels"));
             }
             Reply::Page { id, bitmap: Bitmap { width, height, rgba } }
@@ -426,15 +430,38 @@ mod tests {
         }
     }
 
+    fn page_frame(width: u32, height: u32, pixels: usize) -> Vec<u8> {
+        let mut body = vec![4u8];
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.extend_from_slice(&width.to_le_bytes());
+        body.extend_from_slice(&height.to_le_bytes());
+        body.extend(std::iter::repeat_n(0u8, pixels));
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(body);
+        frame
+    }
+
+    #[test]
+    fn oversized_page_reply_is_an_error() {
+        let huge = page_frame(1 << 31, 1 << 31, 0);
+        assert!(read_reply(&mut huge.as_slice()).is_err());
+        let wide = page_frame(MAX_PAGE_SIDE + 1, 1, (MAX_PAGE_SIDE as usize + 1) * 4);
+        assert!(read_reply(&mut wide.as_slice()).is_err());
+        let ok = page_frame(MAX_PAGE_SIDE, 1, MAX_PAGE_SIDE as usize * 4);
+        assert!(matches!(read_reply(&mut ok.as_slice()), Ok(Some(Reply::Page { .. }))));
+    }
+
     #[test]
     fn render_before_load_fails() {
         let replies = run(&[Request::Render { id: 5, page: 0, width_px: 100 }]);
+        assert_eq!(replies.len(), 2);
         assert!(matches!(&replies[1], Reply::PageFailed { id: 5, .. }));
     }
 
     #[test]
     fn broken_load_answers_broken() {
         let replies = run(&[Request::Load(Arc::from(b"not a pdf".to_vec()))]);
+        assert_eq!(replies.len(), 2);
         assert!(matches!(&replies[1], Reply::LoadFailed(LoadFailure::Broken(_))));
     }
 }

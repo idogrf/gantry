@@ -780,6 +780,7 @@ mod tests {
     fn session(state: SessionState) -> SessionInfo {
         SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: "s1".into(),
             cwd: "/r/app".into(),
             title: "t".into(),

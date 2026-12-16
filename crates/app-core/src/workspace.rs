@@ -3263,6 +3263,7 @@ mod tests {
     fn session_info(id: &str, state: protocol::message::SessionState) -> protocol::message::SessionInfo {
         protocol::message::SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: id.into(),
             cwd: "/r".into(),
             title: String::new(),

@@ -319,25 +319,28 @@ fn unread_colors(preset: Preset, fills: &StatusFills) -> ToneColors {
     ToneColors { fill: Some(fill), ink, dot: done.dot }
 }
 
-/// A session waiting on a background shell: the Working colors with the fill faded into the idle row's fill, so it
-/// reads as working in the background. Follows custom Working and Idle fills; the ink is whichever of the two
-/// tones' inks reads better on it.
+/// A session waiting on a background shell: the Working hue at the idle row's lightness, nudged toward Working, so
+/// it reads as working in the background. Built in HSL, not blended: a pale Working fill mixed into a dark row
+/// only lightens it to grey. Follows custom Working and Idle fills; the ink is whichever of the two tones' inks
+/// reads better on it.
 fn shell_colors(preset: Preset, fills: &StatusFills) -> ToneColors {
     let working = tone_colors(preset, fills, Tone::Working);
     let idle = tone_colors(preset, fills, Tone::Idle);
     let t = tokens(preset);
-    let under = idle.fill.unwrap_or(t.surface);
-    let fill = mix(working.fill.unwrap_or(t.accent), under, shell_fill_strength(preset));
+    let (hue, working_saturation, _) = rgb_to_hsl(working.fill.unwrap_or(t.accent));
+    let (_, _, idle_lightness) = rgb_to_hsl(idle.fill.unwrap_or(t.surface));
+    let (saturation, lift) = shell_tint(preset);
+    let fill = hsl_to_rgb(hue, saturation.min(working_saturation), (idle_lightness + lift).clamp(0.0, 1.0));
     let ink = if contrast(working.ink, fill) > contrast(idle.ink, fill) { working.ink } else { idle.ink };
     ToneColors { fill: Some(fill), ink, dot: working.dot }
 }
 
-/// How much of the Working fill a Shell fill keeps (0..=1): little on a dark preset, so the idle row's light text
-/// stays readable, more on a light one, where both fills are pale and a small share would not show.
-fn shell_fill_strength(preset: Preset) -> f32 {
+/// A Shell fill's saturation and its lightness step from the idle row: a little lighter on a dark preset, so the
+/// idle row's light text stays readable, a little darker on a light one, where both fills are pale.
+fn shell_tint(preset: Preset) -> (f64, f64) {
     match preset {
-        Preset::Mist => 0.2,
-        Preset::MistLight => 0.45,
+        Preset::Mist => (0.30, 0.10),
+        Preset::MistLight => (0.55, -0.035),
     }
 }
 
@@ -675,8 +678,11 @@ mod tests {
             let idle = tone_colors(preset, &defaults, Tone::Idle);
             let shell = tone_colors(preset, &defaults, Tone::Shell);
             let fill = shell.fill.unwrap();
-            assert_eq!(fill, mix(working.fill.unwrap(), idle.fill.unwrap(), shell_fill_strength(preset)));
+            let (hue, saturation, _) = rgb_to_hsl(fill);
+            assert!((hue - rgb_to_hsl(working.fill.unwrap()).0).abs() < 4.0, "{preset:?}: the Working hue");
+            assert!(saturation >= 0.25, "{preset:?}: visibly colored, not grey ({saturation})");
             assert_ne!(shell.fill, idle.fill, "{preset:?}: not the idle fill");
+            assert_ne!(shell.fill, working.fill, "{preset:?}: not the Working fill");
             assert!(contrast(shell.ink, fill) >= 4.5, "{preset:?}: readable");
             assert_eq!(shell.dot, working.dot);
             let fills = StatusFills { working: Some(0xe9c6ef), ..StatusFills::default() };

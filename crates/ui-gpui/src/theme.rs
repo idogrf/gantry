@@ -117,7 +117,7 @@ pub(crate) fn theme(cx: &App) -> &Theme {
 
 /// Corner radii, in pixels: check boxes, chips and small buttons, rows and tabs, panels and panes.
 pub(crate) const RADIUS_TINY: f32 = 3.0;
-/// Corner radius of the shell tile at its largest (22 px); smaller tiles scale it down with their size.
+/// The largest corner radius of the shell tile; a tile rounds to about a quarter of its size, up to this.
 pub(crate) const RADIUS_TILE: f32 = 6.0;
 pub(crate) const RADIUS_SMALL: f32 = 8.0;
 pub(crate) const RADIUS: f32 = 12.0;

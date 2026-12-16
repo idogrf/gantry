@@ -1963,7 +1963,7 @@ impl SidebarView {
                     &session.host,
                 )
                 .map(|badge| {
-                    dir_badge(&badge, &theme).size(theme.ui(22.)).text_size(theme.ui(12.)).rounded(px(RADIUS_TILE))
+                    dir_badge(&badge, &theme).size(theme.ui(19.)).text_size(theme.ui(11.)).rounded(px(RADIUS_TILE))
                 })
                 .filter(|_| close_slot_shown(amount));
                 let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
@@ -2013,7 +2013,7 @@ impl SidebarView {
                                 .when(remote, |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .children(row_chip)
                                 .when(*tone == Tone::Shell, |line| {
-                                    line.child(shell_tile(("shell-tile", index), theme.ui(22.), &theme, self.animate))
+                                    line.child(shell_tile(("shell-tile", index), theme.ui(19.), &theme, self.animate))
                                 })
                                 .children(badge)
                                 .children(project()),
@@ -2125,7 +2125,7 @@ impl SidebarView {
                                 .when(chrome, |line| line.child(globe_icon(colors.ink, &theme)))
                                 .when(!entry.host.is_local(), |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .when(*tone == Tone::Shell, |line| {
-                                    line.child(shell_tile(("shell-tile", index), theme.ui(22.), &theme, self.animate))
+                                    line.child(shell_tile(("shell-tile", index), theme.ui(19.), &theme, self.animate))
                                 })
                                 .children(project()),
                         )
@@ -3042,15 +3042,15 @@ fn file_chip_element(
     div()
         .id(("file-chip", index))
         .flex_none()
-        .h(theme.ui(20.))
-        .w(theme.ui(20.))
+        .h(theme.ui(18.))
+        .w(theme.ui(18.))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(RADIUS_TINY))
         .cursor_pointer()
         .bg(rgb(background))
-        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(13.)).text_color(rgb(glyph)))
+        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(12.)).text_color(rgb(glyph)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |_, _: &MouseDownEvent, _, cx| {

@@ -226,6 +226,15 @@ pub(crate) fn shell_tile(id: impl Into<ElementId>, size: Pixels, theme: &Theme, 
     }
 }
 
+/// The compact sidebar's mark for a session waiting on a background shell: a plain `size` square in the accent
+/// color, too small for the `>_` glyph of [`shell_tile`]. With `animate` the Working glow runs across it; otherwise
+/// it stays still and requests no frames.
+pub(crate) fn shell_dot(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
+    let dot =
+        div().relative().flex_none().size(size).rounded(px(RADIUS_TINY)).overflow_hidden().bg(rgb(theme.tokens.accent));
+    if animate { dot.child(working_sweep(id, px(0.), theme)) } else { dot }
+}
+
 /// Where the glow is at `progress` (0..1 of a pass): the band's left edge as a fraction of the track (it enters
 /// from the left and leaves at the right) and its strength, which fades in and out at the ends so the clip at the
 /// track's edges never shows.

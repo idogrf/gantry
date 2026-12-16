@@ -44,8 +44,8 @@ use crate::pane_drag::DraggedPane;
 use crate::preview_view::bidi_label;
 use crate::settings_store::{SettingsStore, dir_badge_for, shortcut_label};
 use crate::theme::{
-    RADIUS, RADIUS_TINY, Theme, UI_FONT, container_icon, dir_badge, globe_icon, group_tint, pane_marker, pill_sweep,
-    pin_icon, shell_tile, side_line, ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_TILE, RADIUS_TINY, Theme, UI_FONT, container_icon, dir_badge, globe_icon, group_tint, pane_marker,
+    pill_sweep, pin_icon, shell_dot, shell_tile, side_line, ssh_icon, sweeping, theme, working_sweep,
 };
 
 /// The width of the pill that shows a project's state, three dots wide.
@@ -1962,7 +1962,9 @@ impl SidebarView {
                     session.claude_dir.as_deref(),
                     &session.host,
                 )
-                .map(|badge| dir_badge(&badge, &theme).size(theme.ui(22.)).text_size(theme.ui(12.)))
+                .map(|badge| {
+                    dir_badge(&badge, &theme).size(theme.ui(22.)).text_size(theme.ui(12.)).rounded(px(RADIUS_TILE))
+                })
                 .filter(|_| close_slot_shown(amount));
                 let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
@@ -1987,9 +1989,8 @@ impl SidebarView {
                 let bubble = file_chip
                     .filter(|_| !close_slot_shown(amount))
                     .map(|leaf| file_bubble(index, leaf, colors, amount, &theme, cx));
-                let compact_shell = |on: bool| {
-                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(12.), &theme, self.animate))
-                };
+                let compact_shell =
+                    |on: bool| on.then(|| shell_dot(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate));
                 let letter = tile_letter(session_title(session)).to_string();
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
@@ -2108,9 +2109,8 @@ impl SidebarView {
                     chrome: entry.session.as_ref().is_some_and(|session| self.chrome.contains(session)),
                 };
                 let chrome = card.chrome;
-                let compact_shell = |on: bool| {
-                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(12.), &theme, self.animate))
-                };
+                let compact_shell =
+                    |on: bool| on.then(|| shell_dot(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate));
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {

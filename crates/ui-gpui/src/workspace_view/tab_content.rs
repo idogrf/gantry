@@ -25,8 +25,8 @@ use crate::launcher_view::{FolderRow, star};
 use crate::pane_drag::{DraggedFile, DraggedPane};
 use crate::settings_store::SettingsStore;
 use crate::theme::{
-    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, side_line,
-    ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, globe_icon, pane_marker, pin_icon,
+    shell_tile, side_line, ssh_icon, sweeping, theme, working_sweep,
 };
 
 impl WorkspaceView {
@@ -704,6 +704,9 @@ fn pane_header(
         })
         .when(host.is_some(), |header| {
             header.child(ssh_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme))
+        })
+        .when(tone == Some(Tone::Shell), |header| {
+            header.child(shell_tile(("shell-tile-pane", index), theme.ui(20.), theme, animate))
         })
         .children(dir.map(|badge| dir_badge(&badge, theme)))
 }

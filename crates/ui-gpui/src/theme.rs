@@ -189,6 +189,14 @@ pub(crate) fn sweeping(tone: Tone, enabled: bool, window_active: bool) -> bool {
     tone == Tone::Working && enabled && window_active
 }
 
+/// The tile of a session waiting on a background shell: a `size` square in the accent color. With `animate` (the
+/// `animateWorking` setting on and the window active) the Working glow runs across it on the shared clock; otherwise
+/// it stays still and requests no frames.
+pub(crate) fn shell_tile(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
+    let tile = div().relative().flex_none().size(size).rounded(px(4.)).overflow_hidden().bg(rgb(theme.tokens.accent));
+    if animate { tile.child(working_sweep(id, px(0.), theme)) } else { tile }
+}
+
 /// Where the glow is at `progress` (0..1 of a pass): the band's left edge as a fraction of the track (it enters
 /// from the left and leaves at the right) and its strength, which fades in and out at the ends so the clip at the
 /// track's edges never shows.
@@ -371,7 +379,8 @@ mod tests {
         assert!(sweeping(Tone::Working, true, true));
         assert!(!sweeping(Tone::Working, false, true), "setting off");
         assert!(!sweeping(Tone::Working, true, false), "window inactive");
-        for tone in [Tone::NeedsInput, Tone::Done, Tone::Unread, Tone::Idle, Tone::Closed, Tone::Elsewhere] {
+        for tone in [Tone::NeedsInput, Tone::Done, Tone::Unread, Tone::Idle, Tone::Closed, Tone::Elsewhere, Tone::Shell]
+        {
             assert!(!sweeping(tone, true, true), "{tone:?}");
         }
     }

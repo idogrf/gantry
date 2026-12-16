@@ -313,7 +313,8 @@ impl WorkspaceView {
         for session in sessions {
             let SessionState::Managed { pane } = session.state else { continue };
             let Some(leaf) = self.workspace.leaf_for_pane(&PaneKey::new(host.clone(), pane)) else { continue };
-            if status_tone(session.status.as_ref(), Unseen::No) != Tone::Idle && self.workspace.set_unread(leaf, false)
+            if status_tone(session.status.as_ref(), session.shell, Unseen::No) != Tone::Idle
+                && self.workspace.set_unread(leaf, false)
             {
                 self.unseen.remove(&leaf);
                 changed = true;

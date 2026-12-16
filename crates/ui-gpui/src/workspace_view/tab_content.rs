@@ -422,6 +422,7 @@ impl WorkspaceView {
                     .map_or_else(|| view.as_ref().map_or_else(String::new, |view| view.read(cx).title()), String::from);
                 let status = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()).cloned();
                 let title = if status.is_some() { without_claude_glyph(&title).to_string() } else { title };
+                let shell = self.workspace.leaf_shell(leaf, self.sidebar.read(cx).sessions());
                 let unseen = self.unseen_of(leaf);
                 let offline = self.leaf_offline(leaf);
                 let paused = self.workspace.is_paused(leaf);
@@ -511,6 +512,7 @@ impl WorkspaceView {
                                                 leaf,
                                                 title,
                                                 status,
+                                                shell,
                                                 unseen,
                                                 offline,
                                                 paused,
@@ -635,6 +637,7 @@ fn pane_header(
     leaf: NodeId,
     title: String,
     status: Option<SessionStatus>,
+    shell: bool,
     unseen: Unseen,
     offline: bool,
     paused: bool,
@@ -650,9 +653,9 @@ fn pane_header(
     git_chip: Option<gpui::Stateful<Div>>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let tone = leaf_tone(status.as_ref(), unseen, offline, paused);
+    let tone = leaf_tone(status.as_ref(), shell, unseen, offline, paused);
     let colors = tone.map(|tone| theme.tone(tone));
-    let pin = (!offline && status_tone(status.as_ref(), unseen) == Tone::Unread)
+    let pin = (!offline && status_tone(status.as_ref(), shell, unseen) == Tone::Unread)
         .then(|| pin_icon(colors.map_or(theme.tokens.text, |colors| colors.dot), theme));
     let sweep = tone.is_some_and(|tone| sweeping(tone, animate, true));
     let card = HoverCard {

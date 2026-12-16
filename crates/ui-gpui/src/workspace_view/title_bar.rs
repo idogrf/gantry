@@ -424,6 +424,7 @@ impl WorkspaceView {
         let title =
             tab_name.or_else(|| self.sidebar.read(cx).leaf_title(leaf)).unwrap_or_else(|| self.tab_title(index, cx));
         let status = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()).cloned();
+        let shell = self.workspace.leaf_shell(leaf, self.sidebar.read(cx).sessions());
         let unseen = self.unseen_of(leaf);
         let container = self.workspace.leaves.get(&leaf).is_some_and(|leaf| leaf.launch.container.is_some());
         let remote = self.workspace.leaves.get(&leaf).and_then(|leaf| leaf.host.remote_name().map(String::from));
@@ -431,9 +432,9 @@ impl WorkspaceView {
         let dir = self.leaf_dir_badge(leaf, cx);
         let cwd = self.leaf_cwd(leaf, cx);
         let offline = self.leaf_offline(leaf);
-        let tone = leaf_tone(status.as_ref(), unseen, offline, self.workspace.is_paused(leaf));
+        let tone = leaf_tone(status.as_ref(), shell, unseen, offline, self.workspace.is_paused(leaf));
         let colors = tone.map(|tone| theme.tone(tone));
-        let pin = (!offline && status_tone(status.as_ref(), unseen) == Tone::Unread)
+        let pin = (!offline && status_tone(status.as_ref(), shell, unseen) == Tone::Unread)
             .then(|| pin_icon(colors.map_or(theme.tokens.text, |colors| colors.dot), &theme));
         let ink = colors.map_or(theme.tokens.text, |colors| colors.ink);
         let sweep = tone.is_some_and(|tone| sweeping(tone, animate, true));

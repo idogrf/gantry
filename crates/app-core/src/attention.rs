@@ -347,6 +347,20 @@ mod tests {
     }
 
     #[test]
+    fn a_background_shell_keeps_the_run_going_until_it_ends() {
+        let mut tracker = AttentionTracker::default();
+        tracker.reset(&HostId::local(), &[mine(Some(SessionStatus::Idle), 0)]);
+        tracker.update(&HostId::local(), &[mine(Some(SessionStatus::Busy), 1_000)], &[]);
+        let mut waiting = mine(Some(SessionStatus::Busy), 5_000);
+        waiting.shell = true;
+        assert!(tracker.update(&HostId::local(), &[waiting], &[]).is_empty());
+        assert_eq!(
+            kinds(tracker.update(&HostId::local(), &[mine(Some(SessionStatus::Idle), 9_000)], &[])),
+            vec![AlertKind::Finished]
+        );
+    }
+
+    #[test]
     fn the_initial_list_sets_a_baseline_without_alerts() {
         let mut tracker = AttentionTracker::default();
         tracker.reset(&HostId::local(), &[mine(asks(), 1)]);

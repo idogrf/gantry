@@ -265,7 +265,7 @@ impl WorkspaceView {
             }
             let idle = leaf.session.as_deref().and_then(|id| sessions.get(&leaf.host, id)).is_some_and(|info| {
                 matches!(info.state, SessionState::Managed { .. })
-                    && status_tone(info.status.as_ref(), Unseen::No) == Tone::Idle
+                    && status_tone(info.status.as_ref(), info.shell, Unseen::No) == Tone::Idle
             });
             let unread = self.unseen.contains_key(&tab.focused);
             let mark = (idle || unread).then_some((tab.focused, unread));

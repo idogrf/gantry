@@ -156,11 +156,16 @@ impl WorkspaceView {
                     .as_deref()
                     .and_then(|session| sessions.get(&leaf.host, session))
                     .and_then(|info| info.status.as_ref());
+                let shell = leaf
+                    .session
+                    .as_deref()
+                    .and_then(|session| sessions.get(&leaf.host, session))
+                    .is_some_and(|info| info.shell);
                 Some(OpenPane {
                     host: leaf.host.clone(),
                     cwd: leaf.launch.cwd.clone(),
                     claude: leaf.launch.is_claude(),
-                    tone: status_tone(status, self.unseen_of(id)),
+                    tone: status_tone(status, shell, self.unseen_of(id)),
                 })
             })
             .collect();

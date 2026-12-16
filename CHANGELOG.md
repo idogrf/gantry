@@ -10,6 +10,7 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Pause a session** - Hover a Claude session in the sidebar and press pause to turn it off and free its memory. It stays in the sidebar and in its tab, marked Paused, and does not start again when Gantry restarts; press play or Resume conversation to continue it.
 - **Restart with Chrome** - Right-click a running Claude session and choose Restart with Chrome to continue the same conversation with Claude in Chrome turned on. The session keeps Chrome when it is resumed later and shows a globe icon; Restart without Chrome turns it off.
 - **PDF in the preview** - PDFs Claude sends open in the preview pane as a scroll of pages, with zoom and a page counter. Pages render in a separate process, so a broken PDF can't affect Gantry.
+- **Waiting on a shell** - A Claude session that ended its turn while a background shell it started still runs no longer looks like it is working: its row, title-bar chip and pane header take the idle colors with a small glowing tile before the config badge, and Finished waits until the shell is done. Needs a daemon restart.
 
 ### Fixed
 - **Close button on sidebar rows** - The × now shows when you hover a row without a config folder badge (with a single Claude config folder, it never appeared). It and the pause button open right after the title, so the icons, file chip and config folder badge on a row no longer move when you point at it, and the badge stays visible.

@@ -193,7 +193,8 @@ pub(crate) fn sweeping(tone: Tone, enabled: bool, window_active: bool) -> bool {
 /// `animateWorking` setting on and the window active) the Working glow runs across it on the shared clock; otherwise
 /// it stays still and requests no frames.
 pub(crate) fn shell_tile(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
-    let tile = div().relative().flex_none().size(size).rounded(px(4.)).overflow_hidden().bg(rgb(theme.tokens.accent));
+    let tile =
+        div().relative().flex_none().size(size).rounded(px(RADIUS_TINY)).overflow_hidden().bg(rgb(theme.tokens.accent));
     if animate { tile.child(working_sweep(id, px(0.), theme)) } else { tile }
 }
 

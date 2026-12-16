@@ -2991,7 +2991,8 @@ fn ring_insets(inset: f32, boxed: bool, amount: f32) -> (f32, f32) {
 }
 
 /// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right, the Chrome, container
-/// and SSH icons top left, the background shell tile (`shell`, with `lead` as a pair) bottom left. They fade in with `amount`.
+/// and SSH icons top left, the background shell tile (`shell`, with `lead` as a pair) bottom left. They fade in with
+/// `amount`.
 fn corner_marks(
     (lead, shell): (Option<gpui::Div>, Option<gpui::Div>),
     chrome: bool,

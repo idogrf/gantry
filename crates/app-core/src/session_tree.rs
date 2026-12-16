@@ -766,9 +766,9 @@ pub fn most_urgent(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
     let rank = |tone: Tone| match tone {
         Tone::NeedsInput => Some(4),
         Tone::Done => Some(3),
-        Tone::Working | Tone::Shell => Some(2),
+        Tone::Working => Some(2),
         Tone::Unread => Some(1),
-        Tone::Idle | Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
+        Tone::Idle | Tone::Shell | Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
     };
     tones
         .into_iter()
@@ -1816,10 +1816,11 @@ mod tests {
     }
 
     #[test]
-    fn shell_ranks_with_working() {
-        assert_eq!(most_urgent([Tone::Shell]), Some(Tone::Shell));
-        assert_eq!(most_urgent([Tone::Unread, Tone::Shell]), Some(Tone::Shell));
+    fn shell_reads_like_idle_in_a_heading() {
+        assert_eq!(most_urgent([Tone::Shell]), None);
+        assert_eq!(most_urgent([Tone::Unread, Tone::Shell]), Some(Tone::Unread));
         assert_eq!(most_urgent([Tone::Done, Tone::Shell]), Some(Tone::Done));
+        assert_eq!(most_urgent([Tone::Working, Tone::Shell]), Some(Tone::Working));
         assert_eq!(most_urgent([Tone::NeedsInput, Tone::Shell]), Some(Tone::NeedsInput));
     }
 

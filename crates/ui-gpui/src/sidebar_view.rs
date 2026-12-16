@@ -1988,7 +1988,7 @@ impl SidebarView {
                     .filter(|_| !close_slot_shown(amount))
                     .map(|leaf| file_bubble(index, leaf, colors, amount, &theme, cx));
                 let compact_shell = |on: bool| {
-                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(10.), &theme, self.animate))
+                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate))
                 };
                 let letter = tile_letter(session_title(session)).to_string();
                 base.tooltip(hover_card::tooltip(card)).child(
@@ -2109,7 +2109,7 @@ impl SidebarView {
                 };
                 let chrome = card.chrome;
                 let compact_shell = |on: bool| {
-                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(10.), &theme, self.animate))
+                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate))
                 };
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
@@ -3022,7 +3022,7 @@ fn corner_marks(
                 .when(container, |icons| icons.child(container_icon(ink, theme).size(theme.ui(10.))))
                 .when(ssh, |icons| icons.child(ssh_icon(ink, theme).size(theme.ui(10.)))),
         )
-        .children(shell.map(|tile| tile.absolute().bottom(theme.ui(2.)).left(theme.ui(4.))))
+        .children(shell.map(|tile| tile.absolute().bottom(theme.ui(1.)).left(theme.ui(12.))))
 }
 
 /// The chip's background and glyph color: the row's ink as background and its fill (else the `surface`) as glyph.

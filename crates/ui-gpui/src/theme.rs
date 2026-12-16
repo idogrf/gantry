@@ -17,7 +17,7 @@ use gpui::{
 
 use preview_doc::highlight::Token;
 
-use crate::assets::{CONTAINER_ICON, GLOBE_ICON, PIN_ICON, SSH_ICON};
+use crate::assets::{CONTAINER_ICON, GLOBE_ICON, PIN_ICON, SHELL_CHEVRON_ICON, SHELL_CURSOR_ICON, SSH_ICON};
 
 /// The colors and sizes views draw with, a GPUI global replaced whenever the settings change.
 #[derive(Clone)]
@@ -117,6 +117,8 @@ pub(crate) fn theme(cx: &App) -> &Theme {
 
 /// Corner radii, in pixels: check boxes, chips and small buttons, rows and tabs, panels and panes.
 pub(crate) const RADIUS_TINY: f32 = 3.0;
+/// Corner radius of the shell tile at its largest (22 px); smaller tiles scale it down with their size.
+pub(crate) const RADIUS_TILE: f32 = 6.0;
 pub(crate) const RADIUS_SMALL: f32 = 8.0;
 pub(crate) const RADIUS: f32 = 12.0;
 pub(crate) const RADIUS_LARGE: f32 = 16.0;
@@ -189,13 +191,39 @@ pub(crate) fn sweeping(tone: Tone, enabled: bool, window_active: bool) -> bool {
     tone == Tone::Working && enabled && window_active
 }
 
-/// The tile of a session waiting on a background shell: a `size` square in the accent color. With `animate` (the
-/// `animateWorking` setting on and the window active) the Working glow runs across it on the shared clock; otherwise
-/// it stays still and requests no frames.
+/// One blink of the shell tile's cursor.
+const CURSOR_PERIOD: Duration = Duration::from_millis(1200);
+
+/// Whether the shell tile's cursor shows at `progress` (0..1 of a blink): on for the first half, off for the second,
+/// a hard step.
+pub(crate) fn cursor_shown(progress: f32) -> bool {
+    progress < 0.5
+}
+
+/// The tile of a session waiting on a background shell: a `size` square in the accent color with a `>_` prompt
+/// glyph in the on-accent ink. With `animate` (the `animateWorking` setting on and the window active) the Working
+/// glow runs behind the glyph on the shared clock and the underscore blinks like a terminal cursor; otherwise
+/// the tile is still, the underscore stays visible and no frames are requested.
 pub(crate) fn shell_tile(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
+    let id = id.into();
+    let radius = (f32::from(size) * 0.27).min(RADIUS_TILE);
+    let ink = theme.tokens.on_accent;
+    let glyph = |path: &'static str| svg().path(path).absolute().top_0().left_0().size(size).text_color(rgb(ink));
     let tile =
-        div().relative().flex_none().size(size).rounded(px(RADIUS_TINY)).overflow_hidden().bg(rgb(theme.tokens.accent));
-    if animate { tile.child(working_sweep(id, px(0.), theme)) } else { tile }
+        div().relative().flex_none().size(size).rounded(px(radius)).overflow_hidden().bg(rgb(theme.tokens.accent));
+    let cursor = glyph(SHELL_CURSOR_ICON);
+    if animate {
+        let cursor = cursor.with_animation(
+            (id.clone(), "cursor"),
+            Animation::new(CURSOR_PERIOD).repeat_synced().with_max_fps(SWEEP_FPS),
+            move |cursor, progress| {
+                cursor.text_color(if cursor_shown(progress) { rgb(ink).into() } else { hsla(0., 0., 0., 0.) })
+            },
+        );
+        tile.child(working_sweep(id, px(0.), theme)).child(glyph(SHELL_CHEVRON_ICON)).child(cursor)
+    } else {
+        tile.child(glyph(SHELL_CHEVRON_ICON)).child(cursor)
+    }
 }
 
 /// Where the glow is at `progress` (0..1 of a pass): the band's left edge as a fraction of the track (it enters
@@ -374,6 +402,14 @@ mod tests {
     const PRESETS: [Preset; 2] = [Preset::Mist, Preset::MistLight];
     const TONES: [Tone; 7] =
         [Tone::NeedsInput, Tone::Working, Tone::Done, Tone::Unread, Tone::Idle, Tone::Elsewhere, Tone::Closed];
+
+    #[test]
+    fn the_cursor_shows_for_the_first_half_of_a_blink_and_hides_for_the_second() {
+        assert!(cursor_shown(0.));
+        assert!(cursor_shown(0.49));
+        assert!(!cursor_shown(0.5));
+        assert!(!cursor_shown(0.99));
+    }
 
     #[test]
     fn only_a_working_tone_in_an_active_window_with_the_setting_on_sweeps() {

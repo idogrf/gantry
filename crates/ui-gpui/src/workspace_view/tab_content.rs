@@ -706,7 +706,7 @@ fn pane_header(
             header.child(ssh_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme))
         })
         .when(tone == Some(Tone::Shell), |header| {
-            header.child(shell_tile(("shell-tile-pane", index), theme.ui(20.), theme, animate))
+            header.child(shell_tile(("shell-tile-pane", index), theme.ui(16.), theme, animate))
         })
         .children(dir.map(|badge| dir_badge(&badge, theme)))
 }

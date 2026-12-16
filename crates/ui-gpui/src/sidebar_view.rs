@@ -1962,7 +1962,7 @@ impl SidebarView {
                     session.claude_dir.as_deref(),
                     &session.host,
                 )
-                .map(|badge| dir_badge(&badge, &theme))
+                .map(|badge| dir_badge(&badge, &theme).size(theme.ui(22.)).text_size(theme.ui(12.)))
                 .filter(|_| close_slot_shown(amount));
                 let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
@@ -1988,7 +1988,7 @@ impl SidebarView {
                     .filter(|_| !close_slot_shown(amount))
                     .map(|leaf| file_bubble(index, leaf, colors, amount, &theme, cx));
                 let compact_shell = |on: bool| {
-                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate))
+                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(12.), &theme, self.animate))
                 };
                 let letter = tile_letter(session_title(session)).to_string();
                 base.tooltip(hover_card::tooltip(card)).child(
@@ -2012,7 +2012,7 @@ impl SidebarView {
                                 .when(remote, |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .children(row_chip)
                                 .when(*tone == Tone::Shell, |line| {
-                                    line.child(shell_tile(("shell-tile", index), theme.ui(20.), &theme, self.animate))
+                                    line.child(shell_tile(("shell-tile", index), theme.ui(22.), &theme, self.animate))
                                 })
                                 .children(badge)
                                 .children(project()),
@@ -2109,7 +2109,7 @@ impl SidebarView {
                 };
                 let chrome = card.chrome;
                 let compact_shell = |on: bool| {
-                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate))
+                    on.then(|| shell_tile(("shell-tile-compact", index), theme.ui(12.), &theme, self.animate))
                 };
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
@@ -2125,7 +2125,7 @@ impl SidebarView {
                                 .when(chrome, |line| line.child(globe_icon(colors.ink, &theme)))
                                 .when(!entry.host.is_local(), |line| line.child(ssh_icon(colors.ink, &theme)))
                                 .when(*tone == Tone::Shell, |line| {
-                                    line.child(shell_tile(("shell-tile", index), theme.ui(20.), &theme, self.animate))
+                                    line.child(shell_tile(("shell-tile", index), theme.ui(22.), &theme, self.animate))
                                 })
                                 .children(project()),
                         )
@@ -3042,15 +3042,15 @@ fn file_chip_element(
     div()
         .id(("file-chip", index))
         .flex_none()
-        .h(theme.ui(16.))
-        .w(theme.ui(18.))
+        .h(theme.ui(20.))
+        .w(theme.ui(20.))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(RADIUS_TINY))
         .cursor_pointer()
         .bg(rgb(background))
-        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(11.)).text_color(rgb(glyph)))
+        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(13.)).text_color(rgb(glyph)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |_, _: &MouseDownEvent, _, cx| {

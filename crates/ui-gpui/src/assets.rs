@@ -13,6 +13,12 @@ pub(crate) const SSH_ICON: &str = "icons/ssh.svg";
 /// The Chrome session icon (a globe), drawn by `theme::globe_icon`.
 pub(crate) const GLOBE_ICON: &str = "icons/globe.svg";
 
+/// The `>` of the shell tile's prompt glyph, drawn by `theme::shell_tile`.
+pub(crate) const SHELL_CHEVRON_ICON: &str = "icons/shell-chevron.svg";
+
+/// The `_` of the shell tile's prompt glyph (the blinking cursor), drawn by `theme::shell_tile`.
+pub(crate) const SHELL_CURSOR_ICON: &str = "icons/shell-cursor.svg";
+
 /// The folder browser's folder icon, drawn by `launcher_view`.
 pub(crate) const FOLDER_ICON: &str = "icons/folder.svg";
 
@@ -113,6 +119,8 @@ impl AssetSource for Assets {
             OPEN_EXTERNAL_ICON => Some(include_bytes!("../assets/icons/open-external.svg")),
             COPY_ICON => Some(include_bytes!("../assets/icons/copy.svg")),
             DIRECTION_ICON => Some(include_bytes!("../assets/icons/direction.svg")),
+            SHELL_CHEVRON_ICON => Some(include_bytes!("../assets/icons/shell-chevron.svg")),
+            SHELL_CURSOR_ICON => Some(include_bytes!("../assets/icons/shell-cursor.svg")),
             LOGO => Some(include_bytes!("../assets/icons/gantry.png")),
             _ => None,
         };
@@ -124,6 +132,8 @@ impl AssetSource for Assets {
             CONTAINER_ICON.into(),
             SSH_ICON.into(),
             GLOBE_ICON.into(),
+            SHELL_CHEVRON_ICON.into(),
+            SHELL_CURSOR_ICON.into(),
             SPLIT_RIGHT_ICON.into(),
             SPLIT_DOWN_ICON.into(),
             CLOSE_ICON.into(),
@@ -165,6 +175,8 @@ mod tests {
             RESET_ICON,
             COPY_ICON,
             GLOBE_ICON,
+            SHELL_CHEVRON_ICON,
+            SHELL_CURSOR_ICON,
         ] {
             let bytes = Assets.load(icon).unwrap().expect("embedded");
             assert!(std::str::from_utf8(&bytes).unwrap().starts_with("<svg"), "{icon}");

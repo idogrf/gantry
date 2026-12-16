@@ -502,7 +502,7 @@ impl WorkspaceView {
                     .when(container, |chip| chip.child(container_icon(ink, &theme)))
                     .when(remote.is_some(), |chip| chip.child(ssh_icon(ink, &theme)))
                     .when(tone == Some(Tone::Shell), |chip| {
-                        chip.child(shell_tile("shell-tile-title", theme.ui(20.), &theme, animate))
+                        chip.child(shell_tile("shell-tile-title", theme.ui(16.), &theme, animate))
                     })
                     .children(dir.map(|badge| dir_badge(&badge, &theme)))
                     .on_mouse_down(

@@ -12,6 +12,9 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **PDF in the preview** - PDFs Claude sends open in the preview pane as a scroll of pages, with zoom and a page counter. Pages render in a separate process, so a broken PDF can't affect Gantry.
 - **Waiting on a shell** - A Claude session that ended its turn while a background shell it started still runs no longer looks like it is working: its row, title-bar chip and pane header take the idle colors with a small glowing tile before the config badge, and Finished still waits until the shell is done. An SSH host needs the new gantryd to show it. Needs a daemon restart.
 
+### Changed
+- **Sidebar row icons** - The icons after a session's title are now one row of same-size rounded squares, closer together: the Chrome, dev container and SSH icons sit on a soft square in the row's color, and the file chip is light on every row, so it stands out even on a working or finished row.
+
 ### Fixed
 - **Close button on sidebar rows** - The × now shows when you hover a row without a config folder badge (with a single Claude config folder, it never appeared). It and the pause button open right after the title, so the icons, file chip and config folder badge on a row no longer move when you point at it, and the badge stays visible.
 

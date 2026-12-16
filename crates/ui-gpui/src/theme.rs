@@ -8,7 +8,7 @@ use app_core::session_tree::Tone;
 use std::path::Path;
 
 use app_core::settings::{ProjectColors, StatusFills};
-use app_core::theme_colors::{Preset, Tokens, ToneColors, terminal_palette, tone_colors};
+use app_core::theme_colors::{Preset, Tokens, ToneColors, mix, terminal_palette, tone_colors};
 use app_core::workspace::DirBadge;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Div, ElementId, FontWeight, Global, Hsla, IntoElement, ParentElement,
@@ -117,8 +117,14 @@ pub(crate) fn theme(cx: &App) -> &Theme {
 
 /// Corner radii, in pixels: check boxes, chips and small buttons, rows and tabs, panels and panes.
 pub(crate) const RADIUS_TINY: f32 = 3.0;
-/// The largest corner radius of the shell tile; a tile rounds to about a quarter of its size, up to this.
+/// The corner radius of a sidebar row's chips; smaller shell tiles scale it down with their size.
 pub(crate) const RADIUS_TILE: f32 = 6.0;
+/// The size of a sidebar row's chips: Chrome, dev container, SSH, file, shell tile and config badge.
+pub(crate) const ROW_CHIP: f32 = 19.0;
+/// The space between a sidebar row's chips.
+pub(crate) const ROW_CHIP_GAP: f32 = 3.0;
+/// The glyph inside a sidebar row's chip.
+pub(crate) const ROW_CHIP_GLYPH: f32 = 12.0;
 pub(crate) const RADIUS_SMALL: f32 = 8.0;
 pub(crate) const RADIUS: f32 = 12.0;
 pub(crate) const RADIUS_LARGE: f32 = 16.0;
@@ -147,6 +153,20 @@ pub(crate) fn ssh_icon(ink: u32, theme: &Theme) -> Svg {
 /// The Chrome icon (a globe), in `ink` (slightly softened). Marks a session that runs with Claude in Chrome.
 pub(crate) fn globe_icon(ink: u32, theme: &Theme) -> Svg {
     svg().path(GLOBE_ICON).flex_none().size(theme.ui(14.)).text_color(rgba((ink << 8) | 0xd9))
+}
+
+/// A quiet chip of a sidebar row (Chrome, dev container, SSH): `icon` in the row's `ink` on a square of that ink
+/// faded into the row's `fill`, so it reads on every row color and stays behind the file chip.
+pub(crate) fn quiet_chip(icon: &'static str, ink: u32, fill: u32, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .size(theme.ui(ROW_CHIP))
+        .rounded(px(RADIUS_TILE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(mix(ink, fill, 0.16)))
+        .child(svg().path(icon).flex_none().size(theme.ui(ROW_CHIP_GLYPH)).text_color(rgb(ink)))
 }
 
 /// The pin of a row marked unread, in `dot`.
@@ -206,7 +226,7 @@ pub(crate) fn cursor_shown(progress: f32) -> bool {
 /// the tile is still, the underscore stays visible and no frames are requested.
 pub(crate) fn shell_tile(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
     let id = id.into();
-    let radius = (f32::from(size) * 0.27).min(RADIUS_TILE);
+    let radius = (RADIUS_TILE * f32::from(size) / f32::from(theme.ui(ROW_CHIP))).min(RADIUS_TILE);
     let ink = theme.tokens.on_accent;
     let glyph = |path: &'static str| svg().path(path).absolute().top_0().left_0().size(size).text_color(rgb(ink));
     let tile =

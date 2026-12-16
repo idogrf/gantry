@@ -25,8 +25,8 @@ use crate::launcher_view::{FolderRow, star};
 use crate::pane_drag::{DraggedFile, DraggedPane};
 use crate::settings_store::SettingsStore;
 use crate::theme::{
-    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, globe_icon, pane_marker, pin_icon,
-    shell_tile, side_line, ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, side_line,
+    ssh_icon, sweep_strength, sweeping, theme, working_sweep,
 };
 
 impl WorkspaceView {
@@ -689,7 +689,9 @@ fn pane_header(
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgb(colors.and_then(|colors| colors.fill).unwrap_or(theme.tokens.raised)))
         .text_color(rgb(colors.map_or(theme.tokens.text, |colors| colors.ink)))
-        .when(sweep, |header| header.child(working_sweep(("sweep-pane", index), px(RADIUS_SMALL), theme)))
+        .when_some(tone.filter(|_| sweep), |header, tone| {
+            header.child(working_sweep(("sweep-pane", index), px(RADIUS_SMALL), theme, sweep_strength(tone)))
+        })
         .when_some(project, |header, color| header.child(side_line(color, theme)))
         .when_some(marker, |header, color| {
             header.child(pane_marker(color, if project.is_some() { 12. } else { 4. }, theme))
@@ -704,9 +706,6 @@ fn pane_header(
         })
         .when(host.is_some(), |header| {
             header.child(ssh_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme))
-        })
-        .when(tone == Some(Tone::Shell), |header| {
-            header.child(shell_tile(("shell-tile-pane", index), theme.ui(16.), theme, animate))
         })
         .children(dir.map(|badge| dir_badge(&badge, theme)))
 }

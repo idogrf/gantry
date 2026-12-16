@@ -19,8 +19,8 @@ use crate::release_check::{self, CheckRow};
 use crate::self_update::UpdateRow;
 use crate::settings_store::SettingsStore;
 use crate::theme::{
-    RADIUS, RADIUS_SMALL, Theme, busy_bar, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, shell_tile,
-    ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_SMALL, Theme, busy_bar, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, ssh_icon,
+    sweep_strength, sweeping, theme, working_sweep,
 };
 use crate::update_watch::{self};
 use crate::window_frame;
@@ -494,16 +494,15 @@ impl WorkspaceView {
                     .text_color(rgb(ink))
                     .font_weight(FontWeight::SEMIBOLD)
                     .when_some(colors.and_then(|colors| colors.fill), |chip, fill| chip.bg(rgb(fill)))
-                    .when(sweep, |chip| chip.child(working_sweep("sweep-title", px(RADIUS_SMALL), &theme)))
+                    .when_some(tone.filter(|_| sweep), |chip, tone| {
+                        chip.child(working_sweep("sweep-title", px(RADIUS_SMALL), &theme, sweep_strength(tone)))
+                    })
                     .when_some(marker, |chip, color| chip.child(pane_marker(color, 7., &theme)))
                     .children(pin)
                     .child(div().min_w_0().truncate().child(title))
                     .when(chrome, |chip| chip.child(globe_icon(ink, &theme)))
                     .when(container, |chip| chip.child(container_icon(ink, &theme)))
                     .when(remote.is_some(), |chip| chip.child(ssh_icon(ink, &theme)))
-                    .when(tone == Some(Tone::Shell), |chip| {
-                        chip.child(shell_tile("shell-tile-title", theme.ui(16.), &theme, animate))
-                    })
                     .children(dir.map(|badge| dir_badge(&badge, &theme)))
                     .on_mouse_down(
                         MouseButton::Right,

@@ -45,8 +45,8 @@ use crate::preview_view::bidi_label;
 use crate::settings_store::{SettingsStore, dir_badge_for, shortcut_label};
 use crate::theme::{
     RADIUS, RADIUS_TILE, ROW_CHIP, ROW_CHIP_GAP, ROW_CHIP_GLYPH, Theme, UI_FONT, container_icon, dir_badge, globe_icon,
-    group_tint, pane_marker, pill_sweep, pin_icon, quiet_chip, shell_dot, shell_tile, side_line, ssh_icon, sweeping,
-    theme, working_sweep,
+    group_tint, pane_marker, pill_sweep, pin_icon, quiet_chip, side_line, ssh_icon, sweep_strength, sweeping, theme,
+    working_sweep,
 };
 
 /// The width of the pill that shows a project's state, three dots wide.
@@ -1990,13 +1990,16 @@ impl SidebarView {
                 let bubble = file_chip
                     .filter(|_| !close_slot_shown(amount))
                     .map(|leaf| file_bubble(index, leaf, colors, amount, &theme, cx));
-                let compact_shell =
-                    |on: bool| on.then(|| shell_dot(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate));
                 let letter = tile_letter(session_title(session)).to_string();
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
-                            pill.relative().child(working_sweep(("sweep-row", index), px(RADIUS), &theme))
+                            pill.relative().child(working_sweep(
+                                ("sweep-row", index),
+                                px(RADIUS),
+                                &theme,
+                                sweep_strength(*tone),
+                            ))
                         })
                         .text_color(rgb(colors.ink))
                         .child(
@@ -2016,10 +2019,6 @@ impl SidebarView {
                                         remote.then_some(SSH_ICON),
                                     ],
                                     row_chip.map(IntoElement::into_any_element),
-                                    (*tone == Tone::Shell).then(|| {
-                                        shell_tile(("shell-tile", index), theme.ui(ROW_CHIP), &theme, self.animate)
-                                            .into_any_element()
-                                    }),
                                     badge.map(IntoElement::into_any_element),
                                     colors,
                                     &theme,
@@ -2029,7 +2028,7 @@ impl SidebarView {
                         .children(bubble)
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph(letter.into_any_element(), amount, &theme)).child(corner_marks(
-                                (lead_mark(*tone, &colors, &theme), compact_shell(*tone == Tone::Shell)),
+                                lead_mark(*tone, &colors, &theme),
                                 chrome,
                                 container,
                                 remote,
@@ -2092,7 +2091,7 @@ impl SidebarView {
                                 ">_".into_any_element()
                             };
                             pill.child(tile_glyph(glyph, amount, &theme)).child(corner_marks(
-                                (None, None),
+                                None,
                                 false,
                                 false,
                                 !entry.host.is_local(),
@@ -2117,12 +2116,15 @@ impl SidebarView {
                     chrome: entry.session.as_ref().is_some_and(|session| self.chrome.contains(session)),
                 };
                 let chrome = card.chrome;
-                let compact_shell =
-                    |on: bool| on.then(|| shell_dot(("shell-tile-compact", index), theme.ui(8.), &theme, self.animate));
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
-                            pill.relative().child(working_sweep(("sweep-row", index), px(RADIUS), &theme))
+                            pill.relative().child(working_sweep(
+                                ("sweep-row", index),
+                                px(RADIUS),
+                                &theme,
+                                sweep_strength(*tone),
+                            ))
                         })
                         .text_color(rgb(colors.ink))
                         .child(
@@ -2133,10 +2135,6 @@ impl SidebarView {
                                 .children(row_chips(
                                     [chrome.then_some(GLOBE_ICON), None, (!entry.host.is_local()).then_some(SSH_ICON)],
                                     None,
-                                    (*tone == Tone::Shell).then(|| {
-                                        shell_tile(("shell-tile", index), theme.ui(ROW_CHIP), &theme, self.animate)
-                                            .into_any_element()
-                                    }),
                                     None,
                                     colors,
                                     &theme,
@@ -2145,7 +2143,7 @@ impl SidebarView {
                         )
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph("N".into_any_element(), amount, &theme)).child(corner_marks(
-                                (lead_mark(*tone, &colors, &theme), compact_shell(*tone == Tone::Shell)),
+                                lead_mark(*tone, &colors, &theme),
                                 chrome,
                                 false,
                                 !entry.host.is_local(),
@@ -3004,11 +3002,10 @@ fn ring_insets(inset: f32, boxed: bool, amount: f32) -> (f32, f32) {
     (lerp(7.0 + inset, compact, amount), lerp(17.0, compact, amount))
 }
 
-/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right, the Chrome, container
-/// and SSH icons top left, the background shell tile (`shell`, with `lead` as a pair) bottom left. They fade in with
-/// `amount`.
+/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right (`lead`), the Chrome,
+/// container and SSH icons top left. They fade in with `amount`.
 fn corner_marks(
-    (lead, shell): (Option<gpui::Div>, Option<gpui::Div>),
+    lead: Option<gpui::Div>,
     chrome: bool,
     container: bool,
     ssh: bool,
@@ -3036,7 +3033,6 @@ fn corner_marks(
                 .when(container, |icons| icons.child(container_icon(ink, theme).size(theme.ui(10.))))
                 .when(ssh, |icons| icons.child(ssh_icon(ink, theme).size(theme.ui(10.)))),
         )
-        .children(shell.map(|tile| tile.absolute().bottom(theme.ui(1.)).left(theme.ui(12.))))
 }
 
 /// The chip's background and glyph color: the row's ink as background and its fill (else the `surface`) as glyph.
@@ -3045,12 +3041,11 @@ fn chip_colors(colors: ToneColors, surface: u32) -> (u32, u32) {
 }
 
 /// A sidebar row's chips after its title, 3 px apart: the quiet Chrome, dev container and SSH chips (`quiet`, each
-/// `Some` when shown), then the file chip, the shell tile and the config badge. `None` when the row has none, so an
+/// `Some` when shown), then the file chip and the config badge. `None` when the row has none, so an
 /// empty group adds no gap after the title.
 fn row_chips(
     quiet: [Option<&'static str>; 3],
     file: Option<AnyElement>,
-    shell: Option<AnyElement>,
     badge: Option<AnyElement>,
     colors: ToneColors,
     theme: &Theme,
@@ -3061,7 +3056,6 @@ fn row_chips(
         .flatten()
         .map(|icon| quiet_chip(icon, colors.ink, fill, theme).into_any_element())
         .chain(file)
-        .chain(shell)
         .chain(badge)
         .collect();
     (!chips.is_empty()).then(|| div().flex_none().flex().items_center().gap(theme.ui(ROW_CHIP_GAP)).children(chips))

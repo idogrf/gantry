@@ -17,7 +17,7 @@ use gpui::{
 
 use preview_doc::highlight::Token;
 
-use crate::assets::{CONTAINER_ICON, GLOBE_ICON, PIN_ICON, SHELL_CHEVRON_ICON, SHELL_CURSOR_ICON, SSH_ICON};
+use crate::assets::{CONTAINER_ICON, GLOBE_ICON, PIN_ICON, SSH_ICON};
 
 /// The colors and sizes views draw with, a GPUI global replaced whenever the settings change.
 #[derive(Clone)]
@@ -117,9 +117,9 @@ pub(crate) fn theme(cx: &App) -> &Theme {
 
 /// Corner radii, in pixels: check boxes, chips and small buttons, rows and tabs, panels and panes.
 pub(crate) const RADIUS_TINY: f32 = 3.0;
-/// The corner radius of a sidebar row's chips; smaller shell tiles scale it down with their size.
+/// The corner radius of a sidebar row's chips.
 pub(crate) const RADIUS_TILE: f32 = 6.0;
-/// The size of a sidebar row's chips: Chrome, dev container, SSH, file, shell tile and config badge.
+/// The size of a sidebar row's chips: Chrome, dev container, SSH, file and config badge.
 pub(crate) const ROW_CHIP: f32 = 19.0;
 /// The space between a sidebar row's chips.
 pub(crate) const ROW_CHIP_GAP: f32 = 3.0;
@@ -205,54 +205,16 @@ const SWEEP_PERIOD: Duration = Duration::from_millis(2200);
 /// Redraws per second while a glow runs: each one redraws the whole window, so this sets its CPU cost.
 const SWEEP_FPS: f32 = 15.;
 
-/// Whether a row of `tone` shows the Working glow: the setting is on and the window is active (an inactive window
-/// requests no animation frames at all).
+/// Whether a row of `tone` shows the Working glow (Working, and at half strength a session waiting on a background
+/// shell): the setting is on and the window is active (an inactive window requests no animation frames at all).
 pub(crate) fn sweeping(tone: Tone, enabled: bool, window_active: bool) -> bool {
-    tone == Tone::Working && enabled && window_active
+    matches!(tone, Tone::Working | Tone::Shell) && enabled && window_active
 }
 
-/// One blink of the shell tile's cursor.
-const CURSOR_PERIOD: Duration = Duration::from_millis(1200);
-
-/// Whether the shell tile's cursor shows at `progress` (0..1 of a blink): on for the first half, off for the second,
-/// a hard step.
-pub(crate) fn cursor_shown(progress: f32) -> bool {
-    progress < 0.5
-}
-
-/// The tile of a session waiting on a background shell: a `size` square in the accent color with a `>_` prompt
-/// glyph in the on-accent ink. With `animate` (the `animateWorking` setting on and the window active) the Working
-/// glow runs behind the glyph on the shared clock and the underscore blinks like a terminal cursor; otherwise
-/// the tile is still, the underscore stays visible and no frames are requested.
-pub(crate) fn shell_tile(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
-    let id = id.into();
-    let radius = (RADIUS_TILE * f32::from(size) / f32::from(theme.ui(ROW_CHIP))).min(RADIUS_TILE);
-    let ink = theme.tokens.on_accent;
-    let glyph = |path: &'static str| svg().path(path).absolute().top_0().left_0().size(size).text_color(rgb(ink));
-    let tile =
-        div().relative().flex_none().size(size).rounded(px(radius)).overflow_hidden().bg(rgb(theme.tokens.accent));
-    let cursor = glyph(SHELL_CURSOR_ICON);
-    if animate {
-        let cursor = cursor.with_animation(
-            (id.clone(), "cursor"),
-            Animation::new(CURSOR_PERIOD).repeat_synced().with_max_fps(SWEEP_FPS),
-            move |cursor, progress| {
-                cursor.text_color(if cursor_shown(progress) { rgb(ink).into() } else { hsla(0., 0., 0., 0.) })
-            },
-        );
-        tile.child(working_sweep(id, px(0.), theme)).child(glyph(SHELL_CHEVRON_ICON)).child(cursor)
-    } else {
-        tile.child(glyph(SHELL_CHEVRON_ICON)).child(cursor)
-    }
-}
-
-/// The compact sidebar's mark for a session waiting on a background shell: a plain `size` square in the accent
-/// color, too small for the `>_` glyph of [`shell_tile`]. With `animate` the Working glow runs across it; otherwise
-/// it stays still and requests no frames.
-pub(crate) fn shell_dot(id: impl Into<ElementId>, size: Pixels, theme: &Theme, animate: bool) -> Div {
-    let dot =
-        div().relative().flex_none().size(size).rounded(px(RADIUS_TINY)).overflow_hidden().bg(rgb(theme.tokens.accent));
-    if animate { dot.child(working_sweep(id, px(0.), theme)) } else { dot }
+/// How strong the Working glow of a row of `tone` is: full for Working, half for a session waiting on a background
+/// shell, which reads as working in the background.
+pub(crate) fn sweep_strength(tone: Tone) -> f32 {
+    if tone == Tone::Shell { 0.5 } else { 1.0 }
 }
 
 /// Where the glow is at `progress` (0..1 of a pass): the band's left edge as a fraction of the track (it enters
@@ -304,9 +266,9 @@ pub(crate) fn pill_sweep(id: impl Into<ElementId>, inset: Pixels, color: u32) ->
 
 /// The Working glow: put it first inside a relatively positioned, filled row, tab or header. It runs on a track
 /// inset by `inset` (the element's corner radius) from both ends, because GPUI clips to rectangles, not rounded
-/// corners. All glows share one clock.
-pub(crate) fn working_sweep(id: impl Into<ElementId>, inset: Pixels, theme: &Theme) -> impl IntoElement {
-    let peak = if theme.preset == Preset::MistLight { 0.65 } else { 0.45 };
+/// corners. All glows share one clock. `strength` scales its brightness ([`sweep_strength`]).
+pub(crate) fn working_sweep(id: impl Into<ElementId>, inset: Pixels, theme: &Theme, strength: f32) -> impl IntoElement {
+    let peak = strength * if theme.preset == Preset::MistLight { 0.65 } else { 0.45 };
     let glow = |alpha: f32| hsla(0., 0., 1., alpha);
     div().absolute().top_0().bottom_0().left(inset).right(inset).overflow_hidden().child(
         div().absolute().top_0().bottom_0().w(relative(SWEEP_BAND)).flex().with_animation(
@@ -433,22 +395,17 @@ mod tests {
         [Tone::NeedsInput, Tone::Working, Tone::Done, Tone::Unread, Tone::Idle, Tone::Elsewhere, Tone::Closed];
 
     #[test]
-    fn the_cursor_shows_for_the_first_half_of_a_blink_and_hides_for_the_second() {
-        assert!(cursor_shown(0.));
-        assert!(cursor_shown(0.49));
-        assert!(!cursor_shown(0.5));
-        assert!(!cursor_shown(0.99));
-    }
-
-    #[test]
-    fn only_a_working_tone_in_an_active_window_with_the_setting_on_sweeps() {
-        assert!(sweeping(Tone::Working, true, true));
-        assert!(!sweeping(Tone::Working, false, true), "setting off");
-        assert!(!sweeping(Tone::Working, true, false), "window inactive");
-        for tone in [Tone::NeedsInput, Tone::Done, Tone::Unread, Tone::Idle, Tone::Closed, Tone::Elsewhere, Tone::Shell]
-        {
+    fn only_working_and_shell_tones_in_an_active_window_with_the_setting_on_sweep() {
+        for tone in [Tone::Working, Tone::Shell] {
+            assert!(sweeping(tone, true, true), "{tone:?}");
+            assert!(!sweeping(tone, false, true), "{tone:?}: setting off");
+            assert!(!sweeping(tone, true, false), "{tone:?}: window inactive");
+        }
+        for tone in [Tone::NeedsInput, Tone::Done, Tone::Unread, Tone::Idle, Tone::Closed, Tone::Elsewhere] {
             assert!(!sweeping(tone, true, true), "{tone:?}");
         }
+        assert_eq!(sweep_strength(Tone::Working), 1.0);
+        assert_eq!(sweep_strength(Tone::Shell), 0.5);
     }
 
     #[test]

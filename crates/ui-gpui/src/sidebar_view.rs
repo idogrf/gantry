@@ -33,8 +33,8 @@ use protocol::host::{HostId, split_project_key};
 use protocol::message::SessionInfo;
 
 use crate::assets::{
-    CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, EYE_ICON, FILE_ICON, FOLDER_ICON, LAYERS_ICON, PAUSE_ICON,
-    PLAY_ICON,
+    CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, CONTAINER_ICON, EYE_ICON, FILE_ICON, FOLDER_ICON, GLOBE_ICON,
+    LAYERS_ICON, PAUSE_ICON, PLAY_ICON, SSH_ICON,
 };
 use crate::context_menu::{self, OpenMenu};
 use crate::field;
@@ -44,8 +44,9 @@ use crate::pane_drag::DraggedPane;
 use crate::preview_view::bidi_label;
 use crate::settings_store::{SettingsStore, dir_badge_for, shortcut_label};
 use crate::theme::{
-    RADIUS, RADIUS_TINY, Theme, UI_FONT, container_icon, dir_badge, globe_icon, group_tint, pane_marker, pill_sweep,
-    pin_icon, side_line, ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_TILE, ROW_CHIP, ROW_CHIP_GAP, ROW_CHIP_GLYPH, Theme, UI_FONT, container_icon, dir_badge, globe_icon,
+    group_tint, pane_marker, pill_sweep, pin_icon, quiet_chip, side_line, ssh_icon, sweep_strength, sweeping, theme,
+    working_sweep,
 };
 
 /// The width of the pill that shows a project's state, three dots wide.
@@ -1962,7 +1963,9 @@ impl SidebarView {
                     session.claude_dir.as_deref(),
                     &session.host,
                 )
-                .map(|badge| dir_badge(&badge, &theme))
+                .map(|badge| {
+                    dir_badge(&badge, &theme).size(theme.ui(ROW_CHIP)).text_size(theme.ui(11.)).rounded(px(RADIUS_TILE))
+                })
                 .filter(|_| close_slot_shown(amount));
                 let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
@@ -1983,7 +1986,7 @@ impl SidebarView {
                 let chrome = card.chrome;
                 let row_chip = file_chip
                     .filter(|_| close_slot_shown(amount))
-                    .map(|leaf| file_chip_element(index, leaf, colors, &theme, cx));
+                    .map(|leaf| file_chip_element(index, leaf, &theme, cx));
                 let bubble = file_chip
                     .filter(|_| !close_slot_shown(amount))
                     .map(|leaf| file_bubble(index, leaf, colors, amount, &theme, cx));
@@ -1991,7 +1994,12 @@ impl SidebarView {
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
-                            pill.relative().child(working_sweep(("sweep-row", index), px(RADIUS), &theme))
+                            pill.relative().child(working_sweep(
+                                ("sweep-row", index),
+                                px(RADIUS),
+                                &theme,
+                                sweep_strength(*tone),
+                            ))
                         })
                         .text_color(rgb(colors.ink))
                         .child(
@@ -2004,11 +2012,17 @@ impl SidebarView {
                                         }),
                                 )
                                 .children(hover)
-                                .when(chrome, |line| line.child(globe_icon(colors.ink, &theme)))
-                                .when(container, |line| line.child(container_icon(colors.ink, &theme)))
-                                .when(remote, |line| line.child(ssh_icon(colors.ink, &theme)))
-                                .children(row_chip)
-                                .children(badge)
+                                .children(row_chips(
+                                    [
+                                        chrome.then_some(GLOBE_ICON),
+                                        container.then_some(CONTAINER_ICON),
+                                        remote.then_some(SSH_ICON),
+                                    ],
+                                    row_chip.map(IntoElement::into_any_element),
+                                    badge.map(IntoElement::into_any_element),
+                                    colors,
+                                    &theme,
+                                ))
                                 .children(project()),
                         )
                         .children(bubble)
@@ -2105,7 +2119,12 @@ impl SidebarView {
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
-                            pill.relative().child(working_sweep(("sweep-row", index), px(RADIUS), &theme))
+                            pill.relative().child(working_sweep(
+                                ("sweep-row", index),
+                                px(RADIUS),
+                                &theme,
+                                sweep_strength(*tone),
+                            ))
                         })
                         .text_color(rgb(colors.ink))
                         .child(
@@ -2113,8 +2132,13 @@ impl SidebarView {
                                 .children(lead_mark(*tone, &colors, &theme))
                                 .child(title("New session".into()))
                                 .children(hover)
-                                .when(chrome, |line| line.child(globe_icon(colors.ink, &theme)))
-                                .when(!entry.host.is_local(), |line| line.child(ssh_icon(colors.ink, &theme)))
+                                .children(row_chips(
+                                    [chrome.then_some(GLOBE_ICON), None, (!entry.host.is_local()).then_some(SSH_ICON)],
+                                    None,
+                                    None,
+                                    colors,
+                                    &theme,
+                                ))
                                 .children(project()),
                         )
                         .when(amount > 0.0, |pill| {
@@ -2978,8 +3002,8 @@ fn ring_insets(inset: f32, boxed: bool, amount: f32) -> (f32, f32) {
     (lerp(7.0 + inset, compact, amount), lerp(17.0, compact, amount))
 }
 
-/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right, the Chrome, container
-/// and SSH icons top left. They fade in with `amount`.
+/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right (`lead`), the Chrome,
+/// container and SSH icons top left. They fade in with `amount`.
 fn corner_marks(
     lead: Option<gpui::Div>,
     chrome: bool,
@@ -3016,27 +3040,46 @@ fn chip_colors(colors: ToneColors, surface: u32) -> (u32, u32) {
     (colors.ink, colors.fill.unwrap_or(surface))
 }
 
-/// The file chip of a session row: a filled file glyph for a new file. A click opens its preview.
+/// A sidebar row's chips after its title, 3 px apart: the quiet Chrome, dev container and SSH chips (`quiet`, each
+/// `Some` when shown), then the file chip and the config badge. `None` when the row has none, so an
+/// empty group adds no gap after the title.
+fn row_chips(
+    quiet: [Option<&'static str>; 3],
+    file: Option<AnyElement>,
+    badge: Option<AnyElement>,
+    colors: ToneColors,
+    theme: &Theme,
+) -> Option<gpui::Div> {
+    let fill = colors.fill.unwrap_or(theme.tokens.surface);
+    let chips: Vec<AnyElement> = quiet
+        .into_iter()
+        .flatten()
+        .map(|icon| quiet_chip(icon, colors.ink, fill, theme).into_any_element())
+        .chain(file)
+        .chain(badge)
+        .collect();
+    (!chips.is_empty()).then(|| div().flex_none().flex().items_center().gap(theme.ui(ROW_CHIP_GAP)).children(chips))
+}
+
+/// The file chip of a session row: a dark file glyph on a light square (the theme's text color), the same on every
+/// row color. A click opens its preview.
 fn file_chip_element(
     index: usize,
     leaf: NodeId,
-    colors: ToneColors,
     theme: &Theme,
     cx: &mut Context<SidebarView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (background, glyph) = chip_colors(colors, theme.tokens.surface);
     div()
         .id(("file-chip", index))
         .flex_none()
-        .h(theme.ui(16.))
-        .w(theme.ui(18.))
+        .size(theme.ui(ROW_CHIP))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(RADIUS_TINY))
+        .rounded(px(RADIUS_TILE))
         .cursor_pointer()
-        .bg(rgb(background))
-        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(11.)).text_color(rgb(glyph)))
+        .bg(rgb(theme.tokens.text))
+        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(ROW_CHIP_GLYPH)).text_color(rgb(theme.tokens.surface)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |_, _: &MouseDownEvent, _, cx| {

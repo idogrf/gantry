@@ -102,6 +102,7 @@ pub fn resolve(
             };
             // A gone process's last status is not the new pane's.
             let status = if index_state(r) == r.state { status(r, state) } else { None };
+            let shell = status.is_some() && r.activity == Some(Activity::Shell);
             let placed = view.registry.place(r, view.dir_exists);
             let (cwd, cwd_exists) = match placed.as_ref().map(|(_, host)| host) {
                 Some(Some(host)) => (host.clone(), (view.dir_exists)(host)),
@@ -121,6 +122,7 @@ pub fn resolve(
                 claude_dir: r.claude_dir.clone(),
                 last_prompt: r.last_prompt.clone(),
                 sent_files: sent.get(&r.id).cloned().unwrap_or_default(),
+                shell,
                 host: protocol::host::HostId::local(),
             }
         })
@@ -133,7 +135,7 @@ fn status(record: &SessionRecord, state: SessionState) -> Option<SessionStatus> 
         return None;
     }
     record.activity.as_ref().map(|activity| match activity {
-        Activity::Busy => SessionStatus::Busy,
+        Activity::Busy | Activity::Shell => SessionStatus::Busy,
         Activity::Idle => SessionStatus::Idle,
         Activity::Waiting { reason } => SessionStatus::NeedsInput { reason: reason.clone() },
     })
@@ -300,15 +302,18 @@ mod tests {
         (asks.activity, asks.activity_since_ms) = (Some(Activity::Waiting { reason: Some("dialog open".into()) }), 60);
         let mut stale = record("old", IndexState::Closed);
         (stale.activity, stale.activity_since_ms) = (Some(Activity::Idle), 70);
-        let sessions = plain(&[busy, asks, stale], &[pane(7, 100, None)], &[]);
-        let status: Vec<(&str, Option<SessionStatus>, u64)> =
-            sessions.iter().map(|s| (s.id.as_str(), s.status.clone(), s.status_since_ms)).collect();
+        let mut waits = record("waits", IndexState::Running { pid: 100 });
+        (waits.activity, waits.activity_since_ms) = (Some(Activity::Shell), 80);
+        let sessions = plain(&[busy, asks, stale, waits], &[pane(7, 100, None)], &[]);
+        let status: Vec<(&str, Option<SessionStatus>, u64, bool)> =
+            sessions.iter().map(|s| (s.id.as_str(), s.status.clone(), s.status_since_ms, s.shell)).collect();
         assert_eq!(
             status,
             vec![
-                ("busy", Some(SessionStatus::Busy), 50),
-                ("asks", Some(SessionStatus::NeedsInput { reason: Some("dialog open".into()) }), 60),
-                ("old", None, 0),
+                ("busy", Some(SessionStatus::Busy), 50, false),
+                ("asks", Some(SessionStatus::NeedsInput { reason: Some("dialog open".into()) }), 60, false),
+                ("old", None, 0, false),
+                ("waits", Some(SessionStatus::Busy), 80, true),
             ]
         );
     }

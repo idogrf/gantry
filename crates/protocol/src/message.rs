@@ -226,6 +226,9 @@ pub struct SessionInfo {
     /// Files Claude sent to the preview in this session, oldest first.
     #[serde(default)]
     pub sent_files: Vec<SentFile>,
+    /// The turn ended but a background shell still runs; `status` stays `Busy`. Not written when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell: bool,
     /// The host whose daemon reported it. The GUI sets this when the session arrives; it never travels on the wire.
     #[serde(skip)]
     pub host: HostId,
@@ -825,11 +828,39 @@ mod tests {
             claude_dir: None,
             last_prompt: None,
             sent_files: Vec::new(),
+            shell: false,
             host: HostId::named("devbox"),
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(!json.contains("devbox") && !json.contains("host"), "{json}");
         assert!(serde_json::from_str::<SessionInfo>(&json).unwrap().host.is_local());
+    }
+
+    #[test]
+    fn the_shell_flag_defaults_to_false_and_is_not_written_then() {
+        let mut info = SessionInfo {
+            id: "s".into(),
+            cwd: "/r".into(),
+            title: String::new(),
+            last_active_ms: 0,
+            state: SessionState::Closed,
+            cwd_exists: true,
+            status: None,
+            status_since_ms: 0,
+            container: None,
+            claude_dir: None,
+            last_prompt: None,
+            sent_files: Vec::new(),
+            shell: false,
+            host: HostId::local(),
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(!json.contains("shell"), "{json}");
+        assert!(!serde_json::from_str::<SessionInfo>(&json).unwrap().shell);
+        info.shell = true;
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains(r#""shell":true"#), "{json}");
+        assert!(serde_json::from_str::<SessionInfo>(&json).unwrap().shell);
     }
 
     #[test]
@@ -912,6 +943,7 @@ mod tests {
             claude_dir: Some("/home/me/.claude-work".into()),
             last_prompt: Some("Fix the build".into()),
             sent_files: Vec::new(),
+            shell: false,
             host: HostId::local(),
         };
         let json = serde_json::to_string(&session).unwrap();
@@ -948,6 +980,7 @@ mod tests {
             claude_dir: None,
             last_prompt: Some("x".into()),
             sent_files: Vec::new(),
+            shell: false,
             host: HostId::local(),
         };
         let mut json = serde_json::to_value(&session).unwrap();

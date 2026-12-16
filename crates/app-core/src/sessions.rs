@@ -61,6 +61,7 @@ mod tests {
     fn info(id: &str, title: &str) -> SessionInfo {
         SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: id.into(),
             cwd: "/".into(),
             title: title.into(),

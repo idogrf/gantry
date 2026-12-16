@@ -1645,6 +1645,14 @@ impl Workspace {
         session.status.as_ref()
     }
 
+    /// Whether `leaf`'s Claude session waits on a background shell, while its pane runs that session.
+    pub fn leaf_shell(&self, leaf: NodeId, sessions: &SessionStore) -> bool {
+        let Some(leaf) = self.leaves.get(&leaf) else { return false };
+        let Some(pane) = leaf.pane else { return false };
+        let Some(session) = leaf.session.as_deref().and_then(|id| sessions.get(&leaf.host, id)) else { return false };
+        session.shell && session.state == (SessionState::Managed { pane })
+    }
+
     /// The newest prompt of the session `leaf`'s pane runs, if it has one.
     pub fn leaf_last_prompt<'s>(&self, leaf: NodeId, sessions: &'s SessionStore) -> Option<&'s str> {
         let leaf = self.leaves.get(&leaf)?;
@@ -3263,6 +3271,7 @@ mod tests {
     fn session_info(id: &str, state: protocol::message::SessionState) -> protocol::message::SessionInfo {
         protocol::message::SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: id.into(),
             cwd: "/r".into(),
             title: String::new(),

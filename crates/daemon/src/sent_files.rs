@@ -123,6 +123,7 @@ mod tests {
             claude_dir: None,
             last_prompt: None,
             sent_files: Vec::new(),
+            shell: false,
             host: protocol::host::HostId::local(),
         }
     }

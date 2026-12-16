@@ -248,8 +248,8 @@ fn default_tone_colors(preset: Preset, tone: Tone) -> ToneColors {
         Tone::NeedsInput => (Some(0xf7c9a3), 0x3b2414, 0xc9773d),
         Tone::Working => (Some(0xb9d5f6), 0x132a43, 0x4f8fd6),
         Tone::Done | Tone::Unread => (Some(0xc1e5cd), 0x143322, 0x4c9e6b),
-        Tone::Idle if light => (Some(0xe4e8ef), 0x2a3242, t.muted),
-        Tone::Idle => (Some(0x2f3647), 0xd5dae6, t.muted),
+        Tone::Idle | Tone::Shell if light => (Some(0xe4e8ef), 0x2a3242, t.muted),
+        Tone::Idle | Tone::Shell => (Some(0x2f3647), 0xd5dae6, t.muted),
         Tone::Elsewhere if light => (None, 0x3a4356, t.muted),
         Tone::Elsewhere => (None, 0xc9d0de, t.muted),
         Tone::Closed | Tone::Paused if light => (None, t.muted, 0x8a93a5),
@@ -277,11 +277,12 @@ pub fn tone_colors(preset: Preset, fills: &StatusFills, tone: Tone) -> ToneColor
         Tone::Done => fills.done,
         Tone::Idle => fills.idle,
         Tone::Unread => fills.unread,
-        Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
+        Tone::Shell | Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
     };
     let t = tokens(preset);
     let fallback = || match tone {
         Tone::Unread => unread_colors(preset, fills),
+        Tone::Shell => shell_colors(preset, fills),
         _ => default_tone_colors(preset, tone),
     };
     match custom {
@@ -316,6 +317,31 @@ fn unread_colors(preset: Preset, fills: &StatusFills) -> ToneColors {
     let fill = mix(done.fill.unwrap_or(t.surface), t.surface, UNREAD_FILL_STRENGTH);
     let ink = if contrast(done.ink, fill) >= contrast(t.text, fill) { done.ink } else { t.text };
     ToneColors { fill: Some(fill), ink, dot: done.dot }
+}
+
+/// A session waiting on a background shell: the Working hue at the idle row's lightness, nudged toward Working, so
+/// it reads as working in the background. Built in HSL, not blended: a pale Working fill mixed into a dark row
+/// only lightens it to grey. Follows custom Working and Idle fills; the ink is whichever of the two tones' inks
+/// reads better on it.
+fn shell_colors(preset: Preset, fills: &StatusFills) -> ToneColors {
+    let working = tone_colors(preset, fills, Tone::Working);
+    let idle = tone_colors(preset, fills, Tone::Idle);
+    let t = tokens(preset);
+    let (hue, working_saturation, _) = rgb_to_hsl(working.fill.unwrap_or(t.accent));
+    let (_, _, idle_lightness) = rgb_to_hsl(idle.fill.unwrap_or(t.surface));
+    let (saturation, lift) = shell_tint(preset);
+    let fill = hsl_to_rgb(hue, saturation.min(working_saturation), (idle_lightness + lift).clamp(0.0, 1.0));
+    let ink = if contrast(working.ink, fill) > contrast(idle.ink, fill) { working.ink } else { idle.ink };
+    ToneColors { fill: Some(fill), ink, dot: working.dot }
+}
+
+/// A Shell fill's saturation and its lightness step from the idle row: a little lighter on a dark preset, so the
+/// idle row's light text stays readable, a little darker on a light one, where both fills are pale.
+fn shell_tint(preset: Preset) -> (f64, f64) {
+    match preset {
+        Preset::Mist => (0.30, 0.10),
+        Preset::MistLight => (0.55, -0.035),
+    }
 }
 
 /// How much of the Done fill an Unread fill keeps (0..=1).
@@ -642,6 +668,31 @@ mod tests {
             let fills = StatusFills { done: Some(0xffe08a), ..StatusFills::default() };
             assert_ne!(tone_colors(preset, &fills, Tone::Unread), unread);
         }
+    }
+
+    #[test]
+    fn shell_is_a_dim_working_that_follows_a_custom_working_fill() {
+        for preset in PRESETS {
+            let defaults = StatusFills::default();
+            let working = tone_colors(preset, &defaults, Tone::Working);
+            let idle = tone_colors(preset, &defaults, Tone::Idle);
+            let shell = tone_colors(preset, &defaults, Tone::Shell);
+            let fill = shell.fill.unwrap();
+            let (hue, saturation, _) = rgb_to_hsl(fill);
+            assert!((hue - rgb_to_hsl(working.fill.unwrap()).0).abs() < 4.0, "{preset:?}: the Working hue");
+            assert!(saturation >= 0.25, "{preset:?}: visibly colored, not grey ({saturation})");
+            assert_ne!(shell.fill, idle.fill, "{preset:?}: not the idle fill");
+            assert_ne!(shell.fill, working.fill, "{preset:?}: not the Working fill");
+            assert!(contrast(shell.ink, fill) >= 4.5, "{preset:?}: readable");
+            assert_eq!(shell.dot, working.dot);
+            let fills = StatusFills { working: Some(0xe9c6ef), ..StatusFills::default() };
+            assert_ne!(tone_colors(preset, &fills, Tone::Shell), shell, "{preset:?}: follows Working");
+        }
+        assert_eq!(
+            tone_colors(Preset::Mist, &StatusFills::default(), Tone::Shell).ink,
+            tone_colors(Preset::Mist, &StatusFills::default(), Tone::Idle).ink,
+            "dark rows keep the light idle text"
+        );
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub enum Tone {
     Unread,
     /// Idle (or not reporting yet), nothing new.
     Idle,
+    /// Its turn ended but a background shell still runs: the Idle colors, no row sweep.
+    Shell,
     /// Running outside Gantry.
     Elsewhere,
     /// Not running.
@@ -729,9 +731,10 @@ pub enum Unseen {
 }
 
 /// Tone of a session in a Gantry pane from its status and whether its result is unseen.
-pub fn status_tone(status: Option<&SessionStatus>, unseen: Unseen) -> Tone {
+pub fn status_tone(status: Option<&SessionStatus>, shell: bool, unseen: Unseen) -> Tone {
     match (status, unseen) {
         (Some(SessionStatus::NeedsInput { .. }), _) => Tone::NeedsInput,
+        (Some(SessionStatus::Busy), _) if shell => Tone::Shell,
         (Some(SessionStatus::Busy), _) => Tone::Working,
         (_, Unseen::Alert) => Tone::Done,
         (_, Unseen::Marked) => Tone::Unread,
@@ -741,13 +744,19 @@ pub fn status_tone(status: Option<&SessionStatus>, unseen: Unseen) -> Tone {
 
 /// Tone of a leaf's title-bar chip or pane header: Closed while its host is not connected, else from its status
 /// (`None` = no status to color it by).
-pub fn leaf_tone(status: Option<&SessionStatus>, unseen: Unseen, offline: bool, paused: bool) -> Option<Tone> {
+pub fn leaf_tone(
+    status: Option<&SessionStatus>,
+    shell: bool,
+    unseen: Unseen,
+    offline: bool,
+    paused: bool,
+) -> Option<Tone> {
     if paused {
         Some(Tone::Paused)
     } else if offline {
         Some(Tone::Closed)
     } else {
-        status.map(|status| status_tone(Some(status), unseen))
+        status.map(|status| status_tone(Some(status), shell, unseen))
     }
 }
 
@@ -759,7 +768,7 @@ pub fn most_urgent(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
         Tone::Done => Some(3),
         Tone::Working => Some(2),
         Tone::Unread => Some(1),
-        Tone::Idle | Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
+        Tone::Idle | Tone::Shell | Tone::Elsewhere | Tone::Closed | Tone::Paused => None,
     };
     tones
         .into_iter()
@@ -771,7 +780,7 @@ pub fn most_urgent(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
 /// Tone of any session.
 pub fn tone(session: &SessionInfo, unseen: Unseen) -> Tone {
     match session.state {
-        SessionState::Managed { .. } => status_tone(session.status.as_ref(), unseen),
+        SessionState::Managed { .. } => status_tone(session.status.as_ref(), session.shell, unseen),
         SessionState::External { .. } => Tone::Elsewhere,
         SessionState::Closed => Tone::Closed,
     }
@@ -1154,6 +1163,7 @@ pub fn tone_word(tone: Tone) -> &'static str {
         Tone::Done => "Done",
         Tone::Unread => "Unread",
         Tone::Idle => "Idle",
+        Tone::Shell => "Waiting on a background shell",
         Tone::Elsewhere => "Elsewhere",
         Tone::Closed => "Closed",
         Tone::Paused => "Paused",
@@ -1340,6 +1350,7 @@ mod tests {
     fn session(id: &str, cwd: &str, state: SessionState, last_active_ms: u64) -> SessionInfo {
         SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: id.into(),
             cwd: cwd.into(),
             title: format!("title {id}"),
@@ -1530,15 +1541,15 @@ mod tests {
             })
             .collect();
         assert_eq!(tones, vec![(Tone::Closed, "Not connected"), (Tone::Closed, "Not connected")]);
-        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, true, false), Some(Tone::Closed));
-        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, false, false), Some(Tone::Working));
-        assert_eq!(leaf_tone(None, Unseen::No, false, false), None);
+        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), false, Unseen::No, true, false), Some(Tone::Closed));
+        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), false, Unseen::No, false, false), Some(Tone::Working));
+        assert_eq!(leaf_tone(None, false, Unseen::No, false, false), None);
     }
 
     #[test]
     fn paused_wins_over_offline() {
-        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), Unseen::No, true, true), Some(Tone::Paused));
-        assert_eq!(leaf_tone(None, Unseen::No, false, true), Some(Tone::Paused));
+        assert_eq!(leaf_tone(Some(&SessionStatus::Busy), false, Unseen::No, true, true), Some(Tone::Paused));
+        assert_eq!(leaf_tone(None, false, Unseen::No, false, true), Some(Tone::Paused));
         assert_eq!(tone_word(Tone::Paused), "Paused");
         assert_eq!(most_urgent([Tone::Paused]), None);
     }
@@ -1783,7 +1794,34 @@ mod tests {
             tone(&with(external("e", "/a", 1), SessionStatus::NeedsInput { reason: None }), Unseen::No),
             Tone::Elsewhere
         );
-        assert_eq!(status_tone(None, Unseen::No), Tone::Idle);
+        assert_eq!(status_tone(None, false, Unseen::No), Tone::Idle);
+    }
+
+    #[test]
+    fn a_session_waiting_on_a_shell_has_its_own_tone() {
+        let busy = Some(&SessionStatus::Busy);
+        let asks = SessionStatus::NeedsInput { reason: None };
+        assert_eq!(status_tone(busy, false, Unseen::No), Tone::Working);
+        for unseen in [Unseen::No, Unseen::Alert, Unseen::Marked] {
+            assert_eq!(status_tone(busy, true, unseen), Tone::Shell);
+            assert_eq!(status_tone(Some(&asks), true, unseen), Tone::NeedsInput);
+        }
+        assert_eq!(status_tone(Some(&SessionStatus::Idle), true, Unseen::No), Tone::Idle);
+        assert_eq!(leaf_tone(busy, true, Unseen::No, false, false), Some(Tone::Shell));
+        assert_eq!(leaf_tone(busy, true, Unseen::No, true, false), Some(Tone::Closed));
+        let mut session = with(managed("b", "/a", 1), SessionStatus::Busy);
+        session.shell = true;
+        assert_eq!(tone(&session, Unseen::Alert), Tone::Shell);
+        assert_eq!(tone_word(Tone::Shell), "Waiting on a background shell");
+    }
+
+    #[test]
+    fn shell_reads_like_idle_in_a_heading() {
+        assert_eq!(most_urgent([Tone::Shell]), None);
+        assert_eq!(most_urgent([Tone::Unread, Tone::Shell]), Some(Tone::Unread));
+        assert_eq!(most_urgent([Tone::Done, Tone::Shell]), Some(Tone::Done));
+        assert_eq!(most_urgent([Tone::Working, Tone::Shell]), Some(Tone::Working));
+        assert_eq!(most_urgent([Tone::NeedsInput, Tone::Shell]), Some(Tone::NeedsInput));
     }
 
     #[test]

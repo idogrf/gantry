@@ -151,16 +151,14 @@ impl WorkspaceView {
             .into_iter()
             .filter_map(|id| {
                 let leaf = self.workspace.leaves.get(&id).filter(|leaf| leaf.pane.is_some())?;
-                let status = leaf
-                    .session
-                    .as_deref()
-                    .and_then(|session| sessions.get(&leaf.host, session))
-                    .and_then(|info| info.status.as_ref());
+                let info = leaf.session.as_deref().and_then(|session| sessions.get(&leaf.host, session));
+                let status = info.and_then(|info| info.status.as_ref());
+                let shell = info.is_some_and(|info| info.shell);
                 Some(OpenPane {
                     host: leaf.host.clone(),
                     cwd: leaf.launch.cwd.clone(),
                     claude: leaf.launch.is_claude(),
-                    tone: status_tone(status, self.unseen_of(id)),
+                    tone: status_tone(status, shell, self.unseen_of(id)),
                 })
             })
             .collect();

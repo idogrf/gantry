@@ -118,7 +118,8 @@ pub(crate) struct ChildIo {
     requests: Option<mpsc::Sender<Request>>,
 }
 
-#[cfg(test)]
+// Linux only: its one user, `kill_reaps_a_real_child`, checks /proc.
+#[cfg(all(test, target_os = "linux"))]
 impl ChildIo {
     /// The process id.
     pub(crate) fn pid(&self) -> u32 {

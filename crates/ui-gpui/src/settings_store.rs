@@ -179,6 +179,7 @@ fn apply(cx: &mut App) {
     let ui_scale = settings.ui_font_size / BASE_UI_FONT_SIZE;
     let project_colors = settings.project_colors.clone();
     let selection = settings.selection;
+    let marked_border = settings.marked_border;
     store.problems = problems;
     let rebind = store.bound.as_ref() != Some(&store.settings.shortcuts);
     if rebind {
@@ -187,7 +188,7 @@ fn apply(cx: &mut App) {
         cx.clear_key_bindings();
         cx.bind_keys(bindings);
     }
-    cx.set_global(Theme { preset, tokens, fills, selection, ui_scale, project_colors });
+    cx.set_global(Theme { preset, tokens, fills, selection, marked_border, ui_scale, project_colors });
     cx.refresh_windows();
 }
 

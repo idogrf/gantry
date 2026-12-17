@@ -2,4 +2,6 @@
 
 pub mod highlight;
 pub mod markdown;
+pub mod pdf;
+pub mod pdf_wire;
 pub mod words;

@@ -5,6 +5,23 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-17
+
+**TL;DR** Pause a session to free its memory, read PDFs in the preview, mark the session you're working on, and restart a session with Claude in Chrome. Sessions waiting on a background shell now look different, and the sidebar icons are tidier. Needs a daemon restart.
+
+### Added
+- **Pause a session** - Hover a Claude session in the sidebar and press pause to turn it off and free its memory. It stays in the sidebar, marked Paused, and does not start again when Gantry restarts; press play or Resume conversation to continue it.
+- **PDF in the preview** - PDFs Claude sends now open in the preview pane, with zoom and a page counter.
+- **Mark what you're working on** - Double-click a session's row (or use Mark as working on in its right-click menu) to give it a bold title and a border. Double-click again to remove it. The mark stays after a restart.
+- **Restart with Chrome** - Right-click a running Claude session and choose Restart with Chrome to continue the same conversation with Claude in Chrome on. It keeps Chrome when resumed and shows a globe icon.
+
+### Changed
+- **Waiting on a shell** - A session that finished its turn but still runs a background shell now shows a dim version of the Working color, and Finished waits until the shell is done. SSH hosts need the new gantryd. Needs a daemon restart.
+- **Sidebar row icons** - The icons after a session's title are now one row of same-size squares, and the file chip stands out on every row.
+
+### Fixed
+- **Close button on sidebar rows** - The × now shows when you hover a row without a config folder badge (with a single Claude config folder, it never appeared). It and the pause button open right after the title, so the icons, file chip and config folder badge on a row no longer move when you point at it, and the badge stays visible.
+
 ## [0.16.0] - 2026-11-29
 
 ### Added

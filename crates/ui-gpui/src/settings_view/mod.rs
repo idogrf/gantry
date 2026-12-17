@@ -220,6 +220,8 @@ pub(crate) enum SettingsEvent {
     RestartToUpdate,
     /// Open the custom color picker for a status fill.
     CustomColor(app_core::session_tree::Tone),
+    /// Open the custom color picker for the working-on border.
+    CustomMarkedBorder,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}

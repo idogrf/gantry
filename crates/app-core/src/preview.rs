@@ -42,6 +42,8 @@ pub enum FileKind {
     Markdown,
     /// An HTML file: a card that opens the browser, never read.
     Html,
+    /// A PDF document (`pdf`): read and drawn page by page.
+    Pdf,
     /// A type the pane never reads.
     NotPreviewed,
     /// Any other extension: text only when the bytes are valid UTF-8 and small enough.
@@ -55,8 +57,8 @@ const TEXT_EXTENSIONS: &[&str] = &[
 ];
 
 const NOT_PREVIEWED_EXTENSIONS: &[&str] = &[
-    "pdf", "csv", "tsv", "mp4", "mov", "webm", "mkv", "avi", "mp3", "wav", "ogg", "flac", "zip", "gz", "tgz", "tar",
-    "xz", "7z", "rar", "docx", "xlsx", "pptx", "odt", "ods", "odp", "exe", "dll", "so", "dylib", "bin", "iso", "dmg",
+    "csv", "tsv", "mp4", "mov", "webm", "mkv", "avi", "mp3", "wav", "ogg", "flac", "zip", "gz", "tgz", "tar", "xz",
+    "7z", "rar", "docx", "xlsx", "pptx", "odt", "ods", "odp", "exe", "dll", "so", "dylib", "bin", "iso", "dmg",
 ];
 
 /// Classify a file by its lower-cased extension (or, for `Dockerfile` and `Makefile`, its name).
@@ -75,6 +77,7 @@ pub fn kind_of(path: &Path) -> FileKind {
         "svg" => FileKind::Image(ImageType::Svg),
         "md" | "markdown" | "mdown" | "mkd" => FileKind::Markdown,
         "html" | "htm" => FileKind::Html,
+        "pdf" => FileKind::Pdf,
         e if TEXT_EXTENSIONS.contains(&e) => FileKind::Text,
         e if NOT_PREVIEWED_EXTENSIONS.contains(&e) => FileKind::NotPreviewed,
         _ => FileKind::Unknown,
@@ -533,7 +536,9 @@ mod tests {
         assert_eq!(kind_of(Path::new("n.md")), FileKind::Markdown);
         assert_eq!(kind_of(Path::new("Makefile")), FileKind::Text);
         assert_eq!(kind_of(Path::new("p.html")), FileKind::Html);
-        assert_eq!(kind_of(Path::new("r.pdf")), FileKind::NotPreviewed);
+        assert_eq!(kind_of(Path::new("r.pdf")), FileKind::Pdf);
+        assert_eq!(kind_of(Path::new("R.PDF")), FileKind::Pdf);
+        assert!(is_read(FileKind::Pdf));
         assert_eq!(kind_of(Path::new("data.csv")), FileKind::NotPreviewed);
         assert_eq!(kind_of(Path::new("blob.xyz")), FileKind::Unknown);
         assert_eq!(kind_of(Path::new("noext")), FileKind::Unknown);

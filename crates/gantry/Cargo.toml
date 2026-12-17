@@ -11,7 +11,7 @@ workspace = true
 [features]
 default = ["gui"]
 # The window. Off, only `gantryd` builds (a static musl build needs none of the window libraries).
-gui = ["dep:ui-gpui"]
+gui = ["dep:ui-gpui", "dep:preview-doc"]
 
 [[bin]]
 name = "gantry"
@@ -20,6 +20,7 @@ required-features = ["gui"]
 
 [dependencies]
 ui-gpui = { workspace = true, optional = true }
+preview-doc = { workspace = true, optional = true }
 daemon.workspace = true
 tracing-subscriber.workspace = true
 app-core.workspace = true

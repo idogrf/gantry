@@ -77,6 +77,7 @@ impl WorkspaceView {
                 host: None,
                 folder: None,
                 files: None,
+                chrome: false,
             }))
             .on_click(
                 cx.listener(|this, _, window, cx| {
@@ -114,6 +115,12 @@ impl WorkspaceView {
                 self.sync_unseen(cx);
                 cx.notify();
             }
+            MenuAction::MarkWorkingOn(leaf) | MenuAction::UnmarkWorkingOn(leaf) => {
+                if self.workspace.set_marked(leaf, matches!(action, MenuAction::MarkWorkingOn(_))) {
+                    self.save(cx);
+                    self.sync_panes(cx);
+                }
+            }
             MenuAction::MarkRead(leaf) => {
                 self.unseen.remove(&leaf);
                 if self.workspace.set_unread(leaf, false) {
@@ -126,6 +133,8 @@ impl WorkspaceView {
                 let current = self.sidebar.read(cx).leaf_title(leaf).unwrap_or_default();
                 self.open_dialog(dialogs::rename_input(&current), DialogAction::RenameInput { leaf }, window, cx);
             }
+            MenuAction::RestartWithChrome(leaf) => self.confirm_chrome_restart(leaf, true, window, cx),
+            MenuAction::RestartWithoutChrome(leaf) => self.confirm_chrome_restart(leaf, false, window, cx),
             MenuAction::RenamePane(leaf) => {
                 let name = self.workspace.leaf_name(leaf).unwrap_or_default().to_string();
                 self.start_rename(RenameTarget::Pane(leaf), name, window, cx);
@@ -135,6 +144,7 @@ impl WorkspaceView {
                 self.start_rename(RenameTarget::Tab(index), name, window, cx);
             }
             MenuAction::ClosePane(leaf) => self.confirm_close(vec![leaf], window, cx),
+            MenuAction::Pause(leaf) => self.confirm_pause(leaf, window, cx),
             MenuAction::OpenPreview(leaf) => self.open_preview_for(leaf, window, cx),
             MenuAction::ActivateSentFile { leaf, id } => self.activate_file(leaf, &id, window, cx),
             MenuAction::ReopenSentFile { leaf, id } => self.reopen_file(leaf, &id, window, cx),
@@ -255,7 +265,7 @@ impl WorkspaceView {
             }
             let idle = leaf.session.as_deref().and_then(|id| sessions.get(&leaf.host, id)).is_some_and(|info| {
                 matches!(info.state, SessionState::Managed { .. })
-                    && status_tone(info.status.as_ref(), Unseen::No) == Tone::Idle
+                    && status_tone(info.status.as_ref(), info.shell, Unseen::No) == Tone::Idle
             });
             let unread = self.unseen.contains_key(&tab.focused);
             let mark = (idle || unread).then_some((tab.focused, unread));
@@ -387,6 +397,23 @@ impl WorkspaceView {
         let busy = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()) == Some(&SessionStatus::Busy);
         let action = DialogAction::RenameSession { leaf, name: name.to_string() };
         self.open_dialog(dialogs::rename_session(busy), action, window, cx);
+    }
+
+    /// Ask before restarting `leaf`'s Claude session with Chrome (`on`) or without it.
+    fn confirm_chrome_restart(&mut self, leaf: NodeId, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()) == Some(&SessionStatus::Busy);
+        self.open_dialog(dialogs::chrome_restart(on, busy), DialogAction::ChromeRestart { leaf, on }, window, cx);
+    }
+
+    /// Ask before pausing `leaf`'s Claude session, which stops it and keeps the pane.
+    fn confirm_pause(&mut self, leaf: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.read(cx);
+        let title = sidebar.leaf_title(leaf).unwrap_or_default();
+        let busy = matches!(
+            self.workspace.leaf_status(leaf, sidebar.sessions()),
+            Some(SessionStatus::Busy | SessionStatus::NeedsInput { .. })
+        );
+        self.open_dialog(dialogs::pause_session(&title, busy), DialogAction::Pause { leaf }, window, cx);
     }
 
     /// Start the inline rename on the sidebar, showing the sidebar first if it is hidden.

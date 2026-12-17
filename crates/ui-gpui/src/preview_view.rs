@@ -2,7 +2,7 @@
 //! saying why there is nothing to draw). It draws a `PreviewModel` and reports what the user did as `PreviewEvent`s;
 //! `workspace_view` owns the model and acts on the events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use app_core::host_state::HostCard;
+use app_core::pdf_view::{self, AHEAD, Anchor, Direction, PAGE_GAP, PdfLayout, Slot, zoom_step};
 use app_core::preview::{FileKind, TEXT_SIZE_DEFAULT, TabFit, TextDoc, file_name, fit_tabs, kind_of, text_size_step};
 use app_core::preview_zoom::{STEP, WHEEL_STEP_PX, Zoom, wheel_factor};
 use app_core::session_tree::age;
@@ -18,9 +19,9 @@ use app_core::workspace::DropFile;
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment,
     ListHorizontalSizingBehavior, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
-    SharedString, Task, UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::*, px, rgb, rgba, svg,
-    uniform_list,
+    MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
+    ScrollWheelEvent, SharedString, Task, UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::*,
+    px, rgb, rgba, svg, uniform_list,
 };
 use preview_doc::markdown::{DocImage, ImageSrc, LinkTarget, MdDoc, RowKind};
 use protocol::host::HostId;
@@ -108,7 +109,33 @@ pub(crate) enum Content {
     Html,
     /// The read failed, with the reason.
     Failed(String),
+    /// A PDF the helper opened.
+    Pdf {
+        /// The file version's key (`pdf_renderer::file_key`).
+        key: u64,
+        /// Width and height of each page, in points.
+        pages: Arc<[(f32, f32)]>,
+    },
+    /// A PDF that cannot be shown: the card's title ([`PDF_ENCRYPTED`], [`PDF_BROKEN`], [`PDF_WRONG_BUILD`]) and, for
+    /// a broken file, the reason.
+    PdfCard {
+        /// The card's title.
+        title: &'static str,
+        /// The reason, shown under the title.
+        detail: Option<String>,
+    },
 }
+
+/// The card of a password-protected PDF.
+pub(crate) const PDF_ENCRYPTED: &str = "This PDF is password-protected";
+/// The card of a PDF the helper could not open.
+pub(crate) const PDF_BROKEN: &str = "This PDF couldn't be opened";
+/// The card shown when the PDF helper is another build than the running Gantry.
+pub(crate) const PDF_WRONG_BUILD: &str = "Restart Gantry to view PDFs";
+/// The text of a page slot whose render failed.
+const PDF_PAGE_FAILED: &str = "This page couldn't be rendered";
+/// The color of a PDF page: the paper, not a theme color, so pages stay white in a dark theme too.
+const PAGE_WHITE: u32 = 0xffffff;
 
 /// Whether the images a pane reported in view stay reported while it shows `content`: a document, and the moment it
 /// is loading again, keep them (the workspace keeps those images decoded until the view reports again); anything else
@@ -136,6 +163,9 @@ pub(crate) fn same_content(a: &Content, b: &Content) -> bool {
         (Content::TooLarge(a), Content::TooLarge(b)) => a == b,
         (Content::Unsupported { size: a }, Content::Unsupported { size: b }) => a == b,
         (Content::Failed(a), Content::Failed(b)) => a == b,
+        // A key is one version of one file, so its pages are the same too.
+        (Content::Pdf { key: a, .. }, Content::Pdf { key: b, .. }) => a == b,
+        (Content::PdfCard { title: a, detail: x }, Content::PdfCard { title: b, detail: y }) => a == b && x == y,
         (Content::Html, Content::Html)
         | (Content::Loading, Content::Loading)
         | (Content::Missing, Content::Missing)
@@ -147,6 +177,8 @@ pub(crate) fn same_content(a: &Content, b: &Content) -> bool {
             | Content::TooLarge(_)
             | Content::Unsupported { .. }
             | Content::Failed(_)
+            | Content::Pdf { .. }
+            | Content::PdfCard { .. }
             | Content::Html
             | Content::Loading
             | Content::Missing
@@ -181,6 +213,10 @@ pub(crate) struct PreviewModel {
     pub host_card: Option<HostCard>,
     /// Whether Open in system viewer can be used.
     pub can_open: bool,
+    /// The bitmap of each wanted page of the active PDF that has one (at the wanted width, else the closest one).
+    pub pdf_pages: HashMap<usize, Arc<RenderImage>>,
+    /// The wanted pages of the active PDF whose render failed at the wanted width.
+    pub pdf_failed: HashSet<usize>,
 }
 
 /// How long the Undo bar shows after a close.
@@ -220,6 +256,9 @@ pub(crate) enum PreviewEvent {
     Link(LinkTarget),
     /// The set of document images whose rows are being drawn changed (see `PreviewView::images_in_view`).
     ImagesInView,
+    /// The PDF pages to render or their width changed (see `PreviewView::pdf_want`, which the workspace reads again
+    /// on every renderer tick).
+    PdfInView,
 }
 
 /// A selection inside one block of a markdown document, as byte offsets into the block's text.
@@ -407,10 +446,171 @@ enum BarTarget {
     Markdown,
     Text,
     Closed,
+    Pdf,
 }
 
 /// The room under a text or markdown body for the text size bar: its height plus its 12 px offset.
 const BAR_ROOM: f32 = 46.0;
+
+/// The PDF pages a view wants rendered: in priority order, the first `visible` of them on screen, at `width_px`
+/// device pixels wide.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PdfWant {
+    /// Page indexes, visible ones first (`pdf_view::wanted`).
+    pub wanted: Vec<usize>,
+    /// How many of `wanted` are on screen.
+    pub visible: usize,
+    /// The slot width in device pixels.
+    pub width_px: u32,
+}
+
+/// Keep `next` as the last report when it differs from `last`; whether it did (and so must be sent).
+fn report_want(last: &mut Option<PdfWant>, next: PdfWant) -> bool {
+    if last.as_ref() == Some(&next) {
+        return false;
+    }
+    *last = Some(next);
+    true
+}
+
+/// The zoom after `steps` steps of the PDF zoom bar or Ctrl+wheel (positive = larger), within 50-400 %.
+fn step_zoom(zoom: u16, steps: i32) -> u16 {
+    (0..steps.unsigned_abs()).fold(zoom, |zoom, _| zoom_step(zoom, steps > 0))
+}
+
+/// What a PDF tab keeps while another tab is shown: its zoom and its place (`place_at`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeptPdf {
+    /// Zoom in percent.
+    zoom: u16,
+    /// Where it was scrolled to; `None` = the top.
+    place: Option<(Anchor, f32)>,
+}
+
+impl KeptPdf {
+    /// A file shown for the first time: 100 %, at the top.
+    const FRESH: KeptPdf = KeptPdf { zoom: 100, place: None };
+}
+
+/// The zoom and place a newly shown tab starts at: the ones it had while open, else 100 % at the top. Tabs no longer
+/// open are forgotten first, so a closed and reopened file starts over too.
+fn kept_pdf(kept: &mut HashMap<String, KeptPdf>, tabs: &[PreviewTab], active: Option<&str>) -> KeptPdf {
+    kept.retain(|id, _| tabs.iter().any(|tab| &tab.id == id));
+    active.and_then(|id| kept.get(id)).copied().unwrap_or(KeptPdf::FRESH)
+}
+
+/// The full width of a PDF column: the pages plus a gap on each side.
+fn column_width(layout: &PdfLayout) -> f32 {
+    layout.content_width + 2.0 * layout.gap
+}
+
+/// The place of height `y` in a column: its anchor, and how far above the anchored page it is when it lies in a gap
+/// (gaps do not zoom, and `anchor_at` puts a gap on the next page's top).
+fn place_at(layout: &PdfLayout, y: f32) -> (Anchor, f32) {
+    let anchor = pdf_view::anchor_at(layout, y);
+    let above = match layout.slots.get(anchor.page) {
+        Some(slot) if anchor.fraction == 0.0 => (slot.top - y).max(0.0),
+        _ => 0.0,
+    };
+    (anchor, above)
+}
+
+/// The height of a place (`place_at`) in another layout of the same document.
+fn place_y(layout: &PdfLayout, (anchor, above): (Anchor, f32)) -> f32 {
+    pdf_view::scroll_for(layout, anchor) - above
+}
+
+/// The scroll top that shows `place` (`place_at`) in `layout`, clamped to what it can scroll in a viewport
+/// `viewport_h` high.
+fn place_top(layout: &PdfLayout, place: (Anchor, f32), viewport_h: f32) -> f32 {
+    place_y(layout, place).clamp(0.0, (layout.total_height - viewport_h).max(0.0))
+}
+
+/// The scroll position (x, y) after a zoom from layout `old` to `new` that keeps the document point under `at` (in the
+/// viewport) in place: vertically by page and fraction (`anchor_at`), sideways by the share of the column's width;
+/// clamped to what `new` can scroll in a `viewport`.
+fn zoom_scroll(
+    old: &PdfLayout,
+    new: &PdfLayout,
+    scroll: (f32, f32),
+    at: (f32, f32),
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    let y = place_y(new, place_at(old, scroll.1 + at.1)) - at.1;
+    let x = (scroll.0 + at.0) * column_width(new) / column_width(old).max(1.0) - at.0;
+    (x.clamp(0.0, (column_width(new) - viewport.0).max(0.0)), y.clamp(0.0, (new.total_height - viewport.1).max(0.0)))
+}
+
+/// The scroll top after a paging key: PageUp/PageDown move by the viewport less 10 %, Home/End to either end.
+fn key_scroll(key: &str, top: f32, viewport_h: f32, total: f32) -> Option<f32> {
+    let max = (total - viewport_h).max(0.0);
+    let page = viewport_h * 0.9;
+    let top = match key {
+        "pageup" => top - page,
+        "pagedown" => top + page,
+        "home" => 0.0,
+        "end" => max,
+        _ => return None,
+    };
+    Some(top.clamp(0.0, max))
+}
+
+/// The PDF body's own state: zoom, scroll and what the workspace was last told.
+struct PdfState {
+    /// Zoom in percent (100 = the page fits the width); kept per tab while it is open (`kept_pdf`) and on a reload.
+    zoom: u16,
+    /// The scrolled column.
+    scroll: ScrollHandle,
+    /// The way the user last scrolled, for the look-ahead.
+    direction: Direction,
+    /// The scroll top the direction was last measured from.
+    last_top: f32,
+    /// The fit width (the viewport less a gap each side) and UI scale the layout was made for.
+    fit: (f32, f32),
+    /// The viewport width `layout` was made for; another one after layout draws again.
+    viewport_w: f32,
+    /// What `sync_pdf` last built `layout` from: (file version, fit width, zoom, UI scale).
+    built: Option<(u64, f32, u16, f32)>,
+    /// The column drawn last (anchors across a reload or a zoom are taken from it).
+    layout: Option<PdfLayout>,
+    /// The file version `layout` belongs to.
+    key: Option<u64>,
+    /// Where to scroll once the next layout is made (a reload of the file, or a tab shown again), as `place_at`
+    /// gives it.
+    anchor: Option<(Anchor, f32)>,
+    /// What `PdfInView` last reported.
+    reported: Option<PdfWant>,
+}
+
+impl PdfState {
+    fn new() -> PdfState {
+        PdfState {
+            zoom: 100,
+            scroll: ScrollHandle::new(),
+            direction: Direction::Down,
+            last_top: 0.0,
+            fit: (0.0, 1.0),
+            viewport_w: 0.0,
+            built: None,
+            layout: None,
+            key: None,
+            anchor: None,
+            reported: None,
+        }
+    }
+
+    /// The column's scroll position, (x, y), both positive.
+    fn scroll_pos(&self) -> (f32, f32) {
+        let offset = self.scroll.offset();
+        (-f32::from(offset.x), -f32::from(offset.y))
+    }
+
+    /// The viewport's size.
+    fn viewport(&self) -> (f32, f32) {
+        let size = self.scroll.bounds().size;
+        (f32::from(size.width), f32::from(size.height))
+    }
+}
 
 /// A font's measures at the terminal font size.
 struct Metrics {
@@ -483,6 +683,10 @@ pub(crate) struct PreviewView {
     md_width: f32,
     /// The image files of the rows drawn when `ImagesInView` was last sent.
     images_in_view: Vec<PathBuf>,
+    /// The PDF body's zoom, scroll and last report.
+    pdf: PdfState,
+    /// The zoom last set on each open tab's PDF, by tab id (memory only).
+    pdf_kept: HashMap<String, KeptPdf>,
 }
 
 /// Whether `ch` is zero width and belongs to the character before it: combining marks (accents, Hebrew and Arabic
@@ -588,6 +792,8 @@ impl PreviewView {
                 images: HashMap::new(),
                 host_card: None,
                 can_open: false,
+                pdf_pages: HashMap::new(),
+                pdf_failed: HashSet::new(),
             },
             scroll: UniformListScrollHandle::new(),
             closed_scroll: ScrollHandle::new(),
@@ -618,6 +824,8 @@ impl PreviewView {
             frame_images: Vec::new(),
             md_width: 0.0,
             images_in_view: Vec::new(),
+            pdf: PdfState::new(),
+            pdf_kept: HashMap::new(),
         }
     }
 
@@ -636,6 +844,24 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
+            // The PDF tab left keeps its zoom and place for when it is shown again.
+            if let (Some(id), Content::Pdf { .. }) = (&self.model.active, &self.model.content) {
+                let place = self.pdf.layout.as_ref().map(|layout| place_at(layout, self.pdf.scroll_pos().1));
+                self.pdf_kept.insert(id.clone(), KeptPdf { zoom: self.pdf.zoom, place });
+            }
+            self.pdf = PdfState::new();
+            let kept = kept_pdf(&mut self.pdf_kept, &model.tabs, model.active.as_deref());
+            self.pdf.zoom = kept.zoom;
+            self.pdf.anchor = kept.place;
+        }
+        if let Content::Pdf { key, .. } = &model.content {
+            // A new version of the same file (a live reload) keeps the place by page and offset in it.
+            if self.pdf.key.is_some_and(|shown| shown != *key)
+                && let Some(layout) = &self.pdf.layout
+            {
+                self.pdf.anchor = Some(place_at(layout, self.pdf.scroll_pos().1));
+            }
+            self.pdf.key = Some(*key);
         }
         if !same_file || !keeps_images(&model.content) {
             self.images_in_view.clear();
@@ -1051,6 +1277,7 @@ impl PreviewView {
             Content::Markdown(_) => Some(BarTarget::Markdown),
             Content::Text { .. } => Some(BarTarget::Text),
             Content::NoFiles if !self.model.closed.is_empty() => Some(BarTarget::Closed),
+            Content::Pdf { .. } => Some(BarTarget::Pdf),
             _ => None,
         }
     }
@@ -1060,13 +1287,15 @@ impl PreviewView {
         match self.bar_target()? {
             BarTarget::Markdown => Extent::of_list(&self.md_list),
             BarTarget::Text => Extent::of(&self.scroll),
-            BarTarget::Closed => Extent::of_handle(&self.closed_scroll),
+            BarTarget::Closed => Extent::of_handle(&self.closed_scroll, false),
+            BarTarget::Pdf => Extent::of_handle(&self.pdf.scroll, true),
         }
         .map(|extent| Extent { shared_corner: false, ..extent })
     }
 
     /// The scrollbars of the body's scrolling view (the ones that have something to scroll). `Markdown` and `Closed`
-    /// only get a vertical one; the text body also a horizontal one, below the list in the room kept for the bars.
+    /// only get a vertical one; the text and PDF bodies also a horizontal one, below the view in the room kept for the
+    /// bars.
     fn bar_elements(&self, window: &mut Window, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let Some(extent) = self.bar_extent() else { return Vec::new() };
         self.bars.see(extent.offset);
@@ -1179,6 +1408,13 @@ impl PreviewView {
                 let current = self.closed_scroll.offset();
                 self.closed_scroll.set_offset(point(current.x, offset));
             }
+            Some(BarTarget::Pdf) => {
+                let current = self.pdf.scroll.offset();
+                self.pdf.scroll.set_offset(match bar {
+                    Bar::Vertical => point(current.x, offset),
+                    Bar::Horizontal => point(offset, current.y),
+                });
+            }
             None => {}
         }
         cx.notify();
@@ -1203,6 +1439,13 @@ impl PreviewView {
                 let current = self.closed_scroll.offset();
                 let y = clamp(f32::from(current.y + delta.y), extent.viewport.1, extent.contents.1);
                 self.closed_scroll.set_offset(point(current.x, px(y)));
+            }
+            Some(BarTarget::Pdf) => {
+                let current = self.pdf.scroll.offset();
+                self.pdf.scroll.set_offset(point(
+                    px(clamp(f32::from(current.x + delta.x), extent.viewport.0, extent.contents.0)),
+                    px(clamp(f32::from(current.y + delta.y), extent.viewport.1, extent.contents.1)),
+                ));
             }
             None => {}
         }
@@ -1637,8 +1880,9 @@ impl PreviewView {
         )
     }
 
-    /// Catches Ctrl+wheel over the document before the list scrolls and steps the text size. It asks
-    /// `should_handle_scroll`, not `is_hovered`: holding Ctrl is keyboard input, and `is_hovered` is false after any.
+    /// Catches Ctrl+wheel over the document before the list scrolls and steps the text size (a PDF: zooms around the
+    /// pointer). It asks `should_handle_scroll`, not `is_hovered`: holding Ctrl is keyboard input, and `is_hovered` is
+    /// false after any.
     fn text_size_wheel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         canvas(
@@ -1654,7 +1898,14 @@ impl PreviewView {
                     }
                     view.update(cx, |this, cx| {
                         let steps = wheel_text_steps(&mut this.wheel_acc, event.delta);
-                        if steps != 0 {
+                        if steps == 0 {
+                            return;
+                        }
+                        if matches!(this.model.content, Content::Pdf { .. }) {
+                            let origin = this.pdf.scroll.bounds().origin;
+                            let at = (f32::from(event.position.x - origin.x), f32::from(event.position.y - origin.y));
+                            this.zoom_pdf(steps, Some(at), cx);
+                        } else {
                             this.step_text_size(steps, cx);
                         }
                     });
@@ -1825,6 +2076,7 @@ impl PreviewView {
                     host: None,
                     folder: Some(tab.path.display().to_string()),
                     files: None,
+                    chrome: false,
                 };
                 // A tab of a following preview drags its file out (a copy: the tab stays).
                 let dragged = self.model.host.clone().zip(self.model.session.clone()).map(|(host, session)| {
@@ -2174,7 +2426,213 @@ impl PreviewView {
             }
             Content::Html => file_card(vec![muted("HTML files open in your browser").into_any_element()]),
             Content::Failed(reason) => centered(vec![muted_line(reason.clone(), theme)]),
+            Content::Pdf { .. } => self.pdf_body(theme, bars, cx),
+            Content::PdfCard { title, detail } => {
+                let mut lines = vec![div().font_weight(FontWeight::SEMIBOLD).child(*title).into_any_element()];
+                lines.extend(detail.clone().map(|detail| muted_line(detail, theme)));
+                centered(lines)
+            }
         }
+    }
+}
+
+impl PreviewView {
+    /// The PDF pages this view wants rendered for tab `active`, as last reported with `PdfInView`; `None` when the
+    /// view shows another tab (a model built for a newly shown file must not use the last file's pages).
+    pub(crate) fn pdf_want(&self, active: Option<&str>) -> Option<&PdfWant> {
+        self.pdf.reported.as_ref().filter(|_| self.model.active.as_deref() == active)
+    }
+
+    /// Lay the PDF column out for the viewport measured last (only when the file version, fit width, zoom or UI scale
+    /// changed), and scroll to a reload's anchor, or keep the page at the top when the fit width or scale changed.
+    fn sync_pdf(&mut self, ui_scale: f32) {
+        let Content::Pdf { key, pages } = &self.model.content else { return };
+        let (width, height) = self.pdf.viewport();
+        self.pdf.viewport_w = width;
+        let fit = (width - 2.0 * PAGE_GAP * ui_scale).max(1.0);
+        let built = (*key, fit, self.pdf.zoom, ui_scale);
+        if self.pdf.anchor.is_none() && self.pdf.layout.is_some() && self.pdf.built == Some(built) {
+            return;
+        }
+        let layout = pdf_view::layout(pages, fit, self.pdf.zoom, ui_scale);
+        // Page heights follow the width, so a resize keeps the place by page, not by pixels.
+        let top = self.pdf.scroll_pos().1;
+        let resized =
+            self.pdf.layout.as_ref().filter(|_| self.pdf.fit != (fit, ui_scale)).map(|old| place_at(old, top));
+        if let Some(place) = self.pdf.anchor.take().or(resized) {
+            let top = place_top(&layout, place, height);
+            let x = self.pdf.scroll.offset().x;
+            self.pdf.scroll.set_offset(point(x, px(-top)));
+        }
+        self.pdf.fit = (fit, ui_scale);
+        self.pdf.built = Some(built);
+        self.pdf.layout = Some(layout);
+    }
+
+    /// After the column laid out: draw again when its width changed, else note the scroll direction and tell the
+    /// workspace when the wanted pages or their width changed.
+    fn after_pdf_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (width, height) = self.pdf.viewport();
+        if (width - self.pdf.viewport_w).abs() > 0.5 {
+            cx.notify();
+            return;
+        }
+        let Some(layout) = &self.pdf.layout else { return };
+        let top = self.pdf.scroll_pos().1;
+        if top > self.pdf.last_top {
+            self.pdf.direction = Direction::Down;
+        } else if top < self.pdf.last_top {
+            self.pdf.direction = Direction::Up;
+        }
+        self.pdf.last_top = top;
+        let visible = pdf_view::visible(layout, top, height);
+        let wanted = pdf_view::wanted(visible.clone(), layout.slots.len(), self.pdf.direction);
+        let width_px = layout.slots.first().map_or(0, |slot| (slot.width * window.scale_factor()).round() as u32);
+        if report_want(&mut self.pdf.reported, PdfWant { wanted, visible: visible.len(), width_px }) {
+            cx.emit(PreviewEvent::PdfInView);
+        }
+    }
+
+    /// Zoom `steps` steps (positive = larger) around `at` in the viewport, its center when `None`.
+    fn zoom_pdf(&mut self, steps: i32, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        self.set_pdf_zoom(step_zoom(self.pdf.zoom, steps), at, cx);
+    }
+
+    /// Set the zoom, keeping the document point under `at` (the viewport's center when `None`) in place.
+    fn set_pdf_zoom(&mut self, zoom: u16, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let Content::Pdf { pages, .. } = &self.model.content else { return };
+        if zoom == self.pdf.zoom {
+            return;
+        }
+        if let Some(old) = &self.pdf.layout {
+            let viewport = self.pdf.viewport();
+            let at = at.unwrap_or((viewport.0 / 2.0, viewport.1 / 2.0));
+            let (fit, ui_scale) = self.pdf.fit;
+            let new = pdf_view::layout(pages, fit, zoom, ui_scale);
+            let (x, y) = zoom_scroll(old, &new, self.pdf.scroll_pos(), at, viewport);
+            self.pdf.scroll.set_offset(point(px(-x), px(-y)));
+            self.pdf.layout = Some(new);
+        }
+        self.pdf.zoom = zoom;
+        cx.notify();
+    }
+
+    /// A paging key on a PDF (see `key_scroll`); whether it was one.
+    fn pdf_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(layout) = &self.pdf.layout else { return false };
+        let (x, top) = self.pdf.scroll_pos();
+        let Some(next) = key_scroll(key, top, self.pdf.viewport().1, layout.total_height) else { return false };
+        self.pdf.scroll.set_offset(point(px(-x), px(-next)));
+        cx.notify();
+        true
+    }
+
+    /// The PDF's bottom bar: the page counter, then zoom out, the percent (click resets) and zoom in.
+    fn pdf_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let counter = self.pdf.layout.as_ref().map_or_else(String::new, |layout| {
+            pdf_view::counter(layout, self.pdf.scroll_pos().1, self.pdf.viewport().1)
+        });
+        let reset = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            cx.emit(PreviewEvent::Focused);
+            this.set_pdf_zoom(100, None, cx);
+            cx.stop_propagation();
+        });
+        div().absolute().left_0().right_0().bottom(theme.ui(12.)).flex().justify_center().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme.ui(2.))
+                .p(theme.ui(3.))
+                .rounded(px(RADIUS_SMALL))
+                .bg(rgb(theme.tokens.raised))
+                .border_1()
+                .border_color(rgb(theme.tokens.line))
+                .text_xs()
+                .font_family(UI_FONT)
+                .text_color(rgb(theme.tokens.text))
+                .child(div().px(theme.ui(8.)).text_color(rgb(theme.tokens.muted)).child(counter))
+                .child(
+                    self.zoom_button("pdf-smaller", "−", theme, cx, |this, cx| this.zoom_pdf(-1, None, cx))
+                        .tooltip(hover_card::tooltip(plain_card("Zoom out"))),
+                )
+                .child(
+                    div()
+                        .id("pdf-zoom-reset")
+                        .min_w(theme.ui(40.))
+                        .flex()
+                        .justify_center()
+                        .h(theme.ui(22.))
+                        .items_center()
+                        .rounded(px(RADIUS_SMALL))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                        .tooltip(hover_card::tooltip(plain_card("Reset zoom")))
+                        .on_mouse_down(MouseButton::Left, reset)
+                        .child(format!("{}%", self.pdf.zoom)),
+                )
+                .child(
+                    self.zoom_button("pdf-larger", "+", theme, cx, |this, cx| this.zoom_pdf(1, None, cx))
+                        .tooltip(hover_card::tooltip(plain_card("Zoom in"))),
+                ),
+        )
+    }
+
+    /// One page slot: its bitmap scaled to the slot, else a white page with a border (with a card when its render
+    /// failed).
+    fn pdf_page(&self, page: usize, slot: &Slot, gap: f32, theme: &Theme) -> gpui::AnyElement {
+        let place = div()
+            .absolute()
+            .left(px(gap + slot.x))
+            .top(px(slot.top))
+            .w(px(slot.width))
+            .h(px(slot.height))
+            .bg(rgb(PAGE_WHITE));
+        let blank = |place: gpui::Div| place.border_1().border_color(rgb(theme.tokens.line));
+        if self.model.pdf_failed.contains(&page) {
+            blank(place)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(theme.ui(8.))
+                .child(card(theme).child(PDF_PAGE_FAILED))
+                .into_any_element()
+        } else if let Some(image) = self.model.pdf_pages.get(&page) {
+            place.child(img(image.clone()).size_full().object_fit(ObjectFit::Fill)).into_any_element()
+        } else {
+            blank(place).into_any_element()
+        }
+    }
+
+    /// The PDF column: a scroll container as tall and wide as the whole column, holding only the slots near the
+    /// viewport, with its scrollbars and the canvas that reports the wanted pages after layout.
+    fn pdf_body(&self, theme: &Theme, bars: Vec<gpui::AnyElement>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut column = div().relative();
+        if let Some(layout) = &self.pdf.layout {
+            let visible = pdf_view::visible(layout, self.pdf.scroll_pos().1, self.pdf.viewport().1);
+            let drawn = visible.start.saturating_sub(AHEAD)..(visible.end + AHEAD).min(layout.slots.len());
+            column = column
+                .w(px(column_width(layout)))
+                .h(px(layout.total_height))
+                .children(drawn.map(|page| self.pdf_page(page, &layout.slots[page], layout.gap, theme)));
+        }
+        let after = cx.entity();
+        div()
+            .relative()
+            .size_full()
+            .child(div().size_full().pb(theme.ui(BAR_ROOM)).pr(theme.ui(git_scrollbar::WIDTH)).child(
+                div().id("preview-pdf").size_full().overflow_scroll().track_scroll(&self.pdf.scroll).child(column),
+            ))
+            .children(bars)
+            // Prepaints after the column, so the scroll offset and the viewport are this frame's.
+            .child(
+                canvas(
+                    move |_, window, cx| after.update(cx, |this, cx| this.after_pdf_layout(window, cx)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
+            .into_any_element()
     }
 }
 
@@ -2217,6 +2675,7 @@ fn plain_card(title: &str) -> HoverCard {
         host: None,
         folder: None,
         files: None,
+        chrome: false,
     }
 }
 
@@ -2224,6 +2683,7 @@ impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = Instant::now();
         self.sync_zoom();
+        self.sync_pdf(theme(cx).ui_scale);
         let scaled = Self::scaled_theme(cx);
         self.sync_md(&scaled, window, cx);
         self.frame_images.clear();
@@ -2233,8 +2693,9 @@ impl Render for PreviewView {
         let theme = theme(cx).clone();
         let active = self.model.active.clone();
         let host_card = self.model.host_card.clone();
-        let has_text_size =
-            host_card.is_none() && matches!(self.model.content, Content::Markdown(_) | Content::Text { .. });
+        let has_text_size = host_card.is_none()
+            && matches!(self.model.content, Content::Markdown(_) | Content::Text { .. } | Content::Pdf { .. });
+        let is_pdf = matches!(self.model.content, Content::Pdf { .. });
         let undo_label = self.undo.as_ref().map(|(label, _, _)| label.clone());
         let body = match host_card {
             Some(card) => host_card_element(
@@ -2269,6 +2730,11 @@ impl Render for PreviewView {
                         cx.emit(PreviewEvent::Remove(id));
                         cx.stop_propagation();
                     }
+                } else if !key.modifiers.modified()
+                    && matches!(this.model.content, Content::Pdf { .. })
+                    && this.pdf_key(&key.key, cx)
+                {
+                    cx.stop_propagation();
                 } else if key.key == "z" && key.modifiers == Modifiers::secondary_key() && this.undo.is_some() {
                     this.undo_close(cx);
                     cx.stop_propagation();
@@ -2329,7 +2795,8 @@ impl Render for PreviewView {
                         pane.child(self.undo_bar(&label, has_text_size, &theme, window, cx))
                     })
                     .when(has_text_size, |pane| {
-                        pane.child(self.text_size_wheel(cx)).child(self.text_size_bar(&theme, cx))
+                        let bar = if is_pdf { self.pdf_bar(&theme, cx) } else { self.text_size_bar(&theme, cx) };
+                        pane.child(self.text_size_wheel(cx)).child(bar)
                     }),
             )
     }
@@ -2338,6 +2805,93 @@ impl Render for PreviewView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_in_view_changes_only_on_change() {
+        let mut last = None;
+        let want = PdfWant { wanted: vec![0, 1, 2, 3], visible: 1, width_px: 800 };
+        assert!(report_want(&mut last, want.clone()), "the first report goes out");
+        assert!(!report_want(&mut last, want.clone()), "the same pages and width again: no event");
+        let wider = PdfWant { width_px: 1600, ..want.clone() };
+        assert!(report_want(&mut last, wider.clone()));
+        assert!(report_want(&mut last, PdfWant { wanted: vec![1, 2, 3, 4, 0], visible: 2, ..wider }));
+        assert_eq!(last.map(|want| want.visible), Some(2));
+    }
+
+    #[test]
+    fn zoom_and_place_are_kept_per_open_tab() {
+        let tab = |id: &str| PreviewTab {
+            id: id.into(),
+            name: format!("{id}.pdf"),
+            path: format!("/r/{id}.pdf").into(),
+            caption: None,
+            unseen: false,
+            sent_ms: 1,
+        };
+        let mut kept = HashMap::new();
+        let both = [tab("a"), tab("b")];
+        assert_eq!(kept_pdf(&mut kept, &both, Some("a")), KeptPdf::FRESH, "a new file starts at 100 %, at the top");
+        let left = KeptPdf { zoom: 250, place: Some((Anchor { page: 41, fraction: 0.5 }, 0.0)) };
+        kept.insert("a".to_string(), left);
+        // A -> B -> A: B starts fresh, A gets its zoom and place back.
+        assert_eq!(kept_pdf(&mut kept, &both, Some("b")), KeptPdf::FRESH);
+        assert_eq!(kept_pdf(&mut kept, &both, Some("a")), left);
+        // A closed, then reopened: forgotten.
+        assert_eq!(kept_pdf(&mut kept, &[tab("b")], Some("b")), KeptPdf::FRESH);
+        assert_eq!(kept_pdf(&mut kept, &both, Some("a")), KeptPdf::FRESH);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn zoom_keys_and_bar_clamp() {
+        assert_eq!(step_zoom(100, 1), 110);
+        assert_eq!(step_zoom(100, -3), 70);
+        assert_eq!(step_zoom(100, 0), 100);
+        assert_eq!(step_zoom(390, 5), app_core::pdf_view::ZOOM_MAX);
+        assert_eq!(step_zoom(60, -4), app_core::pdf_view::ZOOM_MIN);
+        // Paging keys: one viewport less 10 %, clamped to the column.
+        assert_eq!(key_scroll("pagedown", 0.0, 1000.0, 5000.0), Some(900.0));
+        assert_eq!(key_scroll("pagedown", 3900.0, 1000.0, 5000.0), Some(4000.0));
+        assert_eq!(key_scroll("pageup", 100.0, 1000.0, 5000.0), Some(0.0));
+        assert_eq!(key_scroll("home", 2500.0, 1000.0, 5000.0), Some(0.0));
+        assert_eq!(key_scroll("end", 0.0, 1000.0, 5000.0), Some(4000.0));
+        assert_eq!(key_scroll("end", 0.0, 1000.0, 600.0), Some(0.0), "a short document does not scroll");
+        assert_eq!(key_scroll("a", 0.0, 1000.0, 5000.0), None);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_pointer() {
+        let pages = [(612.0, 792.0); 10];
+        let old = pdf_view::layout(&pages, 600.0, 100, 1.0);
+        let new = pdf_view::layout(&pages, 600.0, 200, 1.0);
+        let (x, y) = zoom_scroll(&old, &new, (0.0, 2000.0), (300.0, 200.0), (624.0, 800.0));
+        // The point 200 px down the viewport is page 2 at the same fraction after the zoom.
+        let before = pdf_view::anchor_at(&old, 2200.0);
+        let after = pdf_view::anchor_at(&new, y + 200.0);
+        assert_eq!(after.page, before.page);
+        assert!((after.fraction - before.fraction).abs() < 1e-3);
+        assert!(x > 0.0, "a column wider than the viewport scrolls sideways toward the pointer");
+        // The top of the document stays the top (a point in a gap keeps its distance to the next page).
+        assert_eq!(zoom_scroll(&new, &old, (0.0, 0.0), (0.0, 0.0), (624.0, 800.0)), (0.0, 0.0));
+        let gap = old.slots[1].top - 5.0;
+        assert!((place_y(&new, place_at(&old, gap)) - (new.slots[1].top - 5.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn resizing_keeps_the_page_at_the_top() {
+        let pages = [(612.0, 792.0); 120];
+        let old = pdf_view::layout(&pages, 600.0, 100, 1.0);
+        let new = pdf_view::layout(&pages, 720.0, 100, 1.0);
+        let top = old.slots[99].top + old.slots[99].height * 0.4;
+        let after = pdf_view::anchor_at(&new, place_top(&new, place_at(&old, top), 800.0));
+        assert_eq!(after.page, 99);
+        assert!((after.fraction - 0.4).abs() < 1e-3, "{}", after.fraction);
+        // Near the end the place is clamped to what the narrower column can scroll.
+        let end = new.total_height - 800.0;
+        let narrow = pdf_view::layout(&pages, 500.0, 100, 1.0);
+        let clamped = place_top(&narrow, place_at(&new, end), 800.0);
+        assert!((clamped - (narrow.total_height - 800.0)).abs() < 1.0, "{clamped}");
+    }
 
     #[test]
     fn middle_release_needs_the_same_tab() {

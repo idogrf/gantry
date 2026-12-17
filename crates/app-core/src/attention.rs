@@ -271,6 +271,7 @@ mod tests {
     fn at(id: &str, state: SessionState, status: Option<SessionStatus>, since: u64) -> SessionInfo {
         SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: id.into(),
             cwd: "/r".into(),
             title: String::new(),
@@ -341,6 +342,20 @@ mod tests {
         tracker.update(&HostId::local(), &[mine(Some(SessionStatus::Busy), 3_500)], &[]);
         assert_eq!(
             kinds(tracker.update(&HostId::local(), &[mine(Some(SessionStatus::Idle), 4_200)], &[])),
+            vec![AlertKind::Finished]
+        );
+    }
+
+    #[test]
+    fn a_background_shell_keeps_the_run_going_until_it_ends() {
+        let mut tracker = AttentionTracker::default();
+        tracker.reset(&HostId::local(), &[mine(Some(SessionStatus::Idle), 0)]);
+        tracker.update(&HostId::local(), &[mine(Some(SessionStatus::Busy), 1_000)], &[]);
+        let mut waiting = mine(Some(SessionStatus::Busy), 5_000);
+        waiting.shell = true;
+        assert!(tracker.update(&HostId::local(), &[waiting], &[]).is_empty());
+        assert_eq!(
+            kinds(tracker.update(&HostId::local(), &[mine(Some(SessionStatus::Idle), 9_000)], &[])),
             vec![AlertKind::Finished]
         );
     }

@@ -22,7 +22,7 @@ use app_core::sidebar_compact::tile_letter;
 use app_core::sidebar_order::SidebarOrder;
 use app_core::split_tree::NodeId;
 use app_core::text_field::TextField;
-use app_core::theme_colors::ToneColors;
+use app_core::theme_colors::{ToneColors, marked_border};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, EventEmitter, FocusHandle, Focusable, FontWeight,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy, Stateful, Task,
@@ -32,7 +32,10 @@ use gpui::{
 use protocol::host::{HostId, split_project_key};
 use protocol::message::SessionInfo;
 
-use crate::assets::{CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, EYE_ICON, FILE_ICON, FOLDER_ICON, LAYERS_ICON};
+use crate::assets::{
+    CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, CONTAINER_ICON, EYE_ICON, FILE_ICON, FOLDER_ICON, GLOBE_ICON,
+    LAYERS_ICON, PAUSE_ICON, PLAY_ICON, SSH_ICON,
+};
 use crate::context_menu::{self, OpenMenu};
 use crate::field;
 use crate::git_scrollbar::Extent;
@@ -41,8 +44,9 @@ use crate::pane_drag::DraggedPane;
 use crate::preview_view::bidi_label;
 use crate::settings_store::{SettingsStore, dir_badge_for, shortcut_label};
 use crate::theme::{
-    RADIUS, RADIUS_TINY, Theme, UI_FONT, container_icon, dir_badge, group_tint, pane_marker, pill_sweep, pin_icon,
-    side_line, ssh_icon, sweeping, theme, working_sweep,
+    RADIUS, RADIUS_TILE, ROW_CHIP, ROW_CHIP_GAP, ROW_CHIP_GLYPH, Theme, UI_FONT, container_icon, dir_badge, globe_icon,
+    group_tint, pane_marker, pill_sweep, pin_icon, quiet_chip, side_line, ssh_icon, sweep_strength, sweeping, theme,
+    working_sweep,
 };
 
 /// The width of the pill that shows a project's state, three dots wide.
@@ -218,6 +222,8 @@ pub struct SidebarView {
     /// Sessions with an alert the user has not seen.
     unseen: HashSet<String>,
     marked: HashSet<String>,
+    /// Sessions that run with Chrome (`Workspace.chrome_sessions`).
+    chrome: HashSet<String>,
     /// The Working glow runs: the setting is on and the window is active.
     animate: bool,
     /// Every row with no filter, every project expanded and no details: the order Ctrl+Tab and the title bar use.
@@ -296,6 +302,7 @@ impl SidebarView {
             details: None,
             unseen: HashSet::new(),
             marked: HashSet::new(),
+            chrome: HashSet::new(),
             animate: false,
             all_rows: Vec::new(),
             rows: Vec::new(),
@@ -374,6 +381,7 @@ impl SidebarView {
                 host: None,
                 folder: None,
                 files: None,
+                chrome: false,
             }))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SidebarEvent::New { claude: false })))
     }
@@ -692,6 +700,14 @@ impl SidebarView {
         }
     }
 
+    /// The sessions that run with Chrome; rebuilds only on change.
+    pub fn set_chrome(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
+        if sessions != self.chrome {
+            self.chrome = sessions;
+            self.rebuild(cx);
+        }
+    }
+
     /// The sent files of each session and whether the badge setting fills the chip; notifies only on change.
     pub fn set_file_counts(
         &mut self,
@@ -922,6 +938,17 @@ impl SidebarView {
         self.scroll.scroll_to_item(next, ScrollStrategy::Center);
     }
 
+    /// The pane a row can mark as working on and whether it is marked: a pane's own row or a Gantry session's row;
+    /// `None` for headings, sessions running outside Gantry and the other rows.
+    fn marked_leaf(&self, row: &Row) -> Option<(NodeId, bool)> {
+        let leaf = match &row.kind {
+            RowKind::Session { leaf: Some(leaf), .. } => *leaf,
+            RowKind::Pane { entry, .. } => entry.leaf,
+            _ => return None,
+        };
+        self.panes.iter().find(|pane| pane.leaf == leaf).map(|pane| (pane.leaf, pane.marked))
+    }
+
     fn activate(&mut self, index: usize, split: bool, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index) else { return };
         self.selected = Some(row.key());
@@ -1061,6 +1088,10 @@ impl SidebarView {
         context.pane_color = menu_leaf
             .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
             .map(|pane| (pane.leaf, pane.color));
+        context.working_on = self.marked_leaf(row);
+        context.chrome = menu_leaf
+            .and_then(|leaf| self.panes.iter().find(|pane| pane.leaf == leaf))
+            .and_then(|pane| pane.session.as_ref().map(|session| (pane.leaf, self.chrome.contains(session))));
         let alone = |leaf: NodeId| self.panes.iter().find(|pane| pane.leaf == leaf).is_none_or(|pane| pane.alone);
         let items = match &row.kind {
             RowKind::Project { path, label, .. } => {
@@ -1537,58 +1568,73 @@ impl SidebarView {
         parts
     }
 
-    /// The close button of row `index`, in the slot of its right-most mark. It replaces `badge` while the row is
-    /// hovered; a row without a badge opens a slot of its own then. Rows that cannot be closed keep `badge`.
-    fn close_slot(
-        &self,
-        index: usize,
-        badge: Option<gpui::Div>,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let Some(action) = menus::middle_click(&self.rows[index]) else { return badge };
-        let group = format!("row-{index}");
-        let danger = theme.tokens.danger;
-        let button = div()
-            .id(("close-row", index))
-            .flex_none()
-            .size(theme.ui(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba((danger << 8) | 0x24)))
-            .child(svg().path(CLOSE_ICON).size(theme.ui(14.)).text_color(rgba((danger << 8) | 0xc7)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                    cx.emit(SidebarEvent::Menu(action.clone()));
-                    cx.stop_propagation();
-                }),
-            );
-        Some(match badge {
-            Some(badge) => {
-                div().relative().flex_none().child(badge.group_hover(group.clone(), |style| style.opacity(0.))).child(
-                    button
-                        .absolute()
-                        .top(px(-2.))
-                        .left(px(-2.))
-                        .opacity(0.)
-                        .group_hover(group, |style| style.opacity(1.)),
+    /// The buttons row `index` shows while hovered, right after its title: the `menus::hover_action` button (pause /
+    /// resume), then the close button. Each opens a slot of its own, taking the room from the title, so the marks
+    /// after them (icons, file chip, config dir badge) never move. None when the row has neither. A slot that opens on
+    /// hover changes the layout, which GPUI's group hover only does for an element with an id.
+    fn hover_buttons(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let button = |id: &'static str, action: MenuAction, icon: &'static str, size: f32, color: u32| {
+            div()
+                .id((id, index))
+                .flex_none()
+                .size(theme.ui(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgba((color << 8) | 0x24)))
+                .child(svg().path(icon).size(theme.ui(size)).text_color(rgba((color << 8) | 0xc7)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                        cx.emit(SidebarEvent::Menu(action.clone()));
+                        cx.stop_propagation();
+                    }),
                 )
+        };
+        let row = &self.rows[index];
+        let action = match menus::hover_action(row) {
+            Some(action @ MenuAction::Pause(_)) => {
+                let ink = row_tone(row).map_or(theme.tokens.text, |tone| theme.tone(tone).ink);
+                Some(button("hover-action", action, PAUSE_ICON, 12., ink).tooltip(tip("Pause session")))
             }
-            None => {
-                let (gap, open) = (theme.ui(8.), theme.ui(20.));
-                div()
-                    .flex_none()
-                    .w(px(0.))
-                    .ml(-gap)
-                    .overflow_hidden()
-                    .group_hover(group, move |style| style.w(open).ml(px(0.)))
-                    .child(button)
+            Some(action) => {
+                Some(button("hover-action", action, PLAY_ICON, 12., theme.tokens.accent).tooltip(tip("Resume session")))
             }
-        })
+            None => None,
+        };
+        let close =
+            menus::middle_click(row).map(|action| button("close-row", action, CLOSE_ICON, 14., theme.tokens.danger));
+        if action.is_none() && close.is_none() {
+            return None;
+        }
+        let group = format!("row-{index}");
+        let (open, gap, row_gap) = (theme.ui(20.), theme.ui(4.), theme.ui(8.));
+        let both = action.is_some() && close.is_some();
+        let slot = |id: &'static str, button: Stateful<gpui::Div>, spaced: bool| {
+            let group = group.clone();
+            div()
+                .id((id, index))
+                .flex_none()
+                .w(px(0.))
+                .overflow_hidden()
+                .group_hover(group, move |style| if spaced { style.w(open).mr(gap) } else { style.w(open) })
+                .child(button)
+        };
+        Some(
+            div()
+                .id(("hover-buttons", index))
+                .flex_none()
+                .flex()
+                .items_center()
+                // Shut, the buttons take no room and cancel the row's gap before them.
+                .ml(-row_gap)
+                .group_hover(group.clone(), |style| style.ml(px(0.)))
+                .children(action.map(|button| slot("hover-slot", button, both)))
+                .children(close.map(|button| slot("close-slot", button, false)))
+                .into_any_element(),
+        )
     }
 
     fn render_row_content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
@@ -1618,6 +1664,14 @@ impl SidebarView {
                 // clicked, by identity, or on nothing if it is gone.
                 if let Some(index) = session_tree::find(&this.rows, &key) {
                     this.activate(index, event.modifiers().secondary(), cx);
+                    // A double-click toggles the pane's working-on mark.
+                    if event.click_count() == 2
+                        && let Some((leaf, marked)) = this.marked_leaf(&this.rows[index])
+                    {
+                        let action =
+                            if marked { MenuAction::UnmarkWorkingOn(leaf) } else { MenuAction::MarkWorkingOn(leaf) };
+                        cx.emit(SidebarEvent::Menu(action));
+                    }
                 }
             }))
             // A middle click closes the pane or tab the row stands for (press and release on the same row).
@@ -1654,7 +1708,20 @@ impl SidebarView {
                     }
                 }),
             );
+        // A row marked as working on: its border color (from its status colors; a shell row has none).
+        let marked = self.marked_leaf(row).is_some_and(|(_, marked)| marked);
+        let mark = marked.then(|| {
+            let tone = match &row.kind {
+                RowKind::Session { tone, .. } => Some(*tone),
+                RowKind::Pane { entry, tone, .. } if entry.claude => Some(*tone),
+                _ => None,
+            };
+            let colors = tone.map(|tone| (tone, theme.tone(tone)));
+            marked_border(theme.marked_border, colors.as_ref().map(|(tone, c)| (*tone, c)), theme.tokens.accent)
+        });
         // The visible part of a row: a rounded pill; the selection ring is drawn outside it.
+        // A paused row has a dashed outline, so it reads as kept on purpose rather than ended.
+        let paused = row_tone(row) == Some(Tone::Paused);
         let pill = |fill: Option<u32>| {
             div()
                 .size_full()
@@ -1675,6 +1742,8 @@ impl SidebarView {
                     Some(fill) => pill.bg(rgb(fill)),
                     None => pill.hover(|style| style.bg(rgb(theme.tokens.raised))),
                 })
+                .children(mark.into_iter().flat_map(marked_rings))
+                .when(paused, |pill| pill.border_1().border_dashed().border_color(rgb(theme.tone(Tone::Paused).dot)))
         };
         // The row's project color, as a side line inside the pill's left edge.
         let line = row.project.as_ref().and_then(|root| theme.project(root));
@@ -1701,7 +1770,14 @@ impl SidebarView {
         let line_content =
             |faded: f32| div().flex_1().min_w_0().flex().flex_row().items_center().gap_2().opacity(faded);
         let label_rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
-        let title = |text: String| div().flex_1().min_w_0().truncate().child(bidi_label(&text, label_rtl));
+        let title = |text: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(marked, |title| title.font_weight(FontWeight::BOLD))
+                .child(bidi_label(&text, label_rtl))
+        };
         let aside =
             |text: String, ink: u32| div().flex_none().text_xs().text_color(rgba((ink << 8) | 0xcc)).child(text);
         let guide = row.in_tab.then(|| {
@@ -1879,7 +1955,7 @@ impl SidebarView {
                 let colors = theme.tone(*tone);
                 let counts = self.file_counts.get(&(session.host.clone(), session.id.clone())).copied();
                 let file_chip = counts.zip(*leaf).and_then(|(counts, leaf)| {
-                    chip_shown(counts, *tone == Tone::Closed, self.file_badge).then_some(leaf)
+                    chip_shown(counts, matches!(tone, Tone::Closed | Tone::Paused), self.file_badge).then_some(leaf)
                 });
                 let files = counts.filter(|counts| counts.total > 0).map(files_line);
                 let badge = dir_badge_for(
@@ -1887,8 +1963,11 @@ impl SidebarView {
                     session.claude_dir.as_deref(),
                     &session.host,
                 )
-                .map(|badge| dir_badge(&badge, &theme));
-                let close = self.close_slot(index, badge, &theme, cx).filter(|_| close_slot_shown(amount));
+                .map(|badge| {
+                    dir_badge(&badge, &theme).size(theme.ui(ROW_CHIP)).text_size(theme.ui(11.)).rounded(px(RADIUS_TILE))
+                })
+                .filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
                     title: session_title(session).to_string(),
                     status: Some(note.clone()),
@@ -1901,11 +1980,13 @@ impl SidebarView {
                     host: session.host.remote_name().map(String::from),
                     folder: Some(display_path(&session.cwd, std::env::home_dir().as_deref())),
                     files,
+                    chrome: self.chrome.contains(&session.id),
                 };
                 let (container, remote) = (session.container.is_some(), !session.host.is_local());
+                let chrome = card.chrome;
                 let row_chip = file_chip
                     .filter(|_| close_slot_shown(amount))
-                    .map(|leaf| file_chip_element(index, leaf, colors, &theme, cx));
+                    .map(|leaf| file_chip_element(index, leaf, &theme, cx));
                 let bubble = file_chip
                     .filter(|_| !close_slot_shown(amount))
                     .map(|leaf| file_bubble(index, leaf, colors, amount, &theme, cx));
@@ -1913,7 +1994,12 @@ impl SidebarView {
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
-                            pill.relative().child(working_sweep(("sweep-row", index), px(RADIUS), &theme))
+                            pill.relative().child(working_sweep(
+                                ("sweep-row", index),
+                                px(RADIUS),
+                                &theme,
+                                sweep_strength(*tone),
+                            ))
                         })
                         .text_color(rgb(colors.ink))
                         .child(
@@ -1921,20 +2007,29 @@ impl SidebarView {
                                 .children(lead_mark(*tone, &colors, &theme))
                                 .child(
                                     title(session_title(session).to_string())
-                                        .when(*tone == Tone::NeedsInput, |title| {
-                                            title.font_weight(FontWeight::SEMIBOLD)
+                                        .when_some(title_weight(marked, *tone), |title, weight| {
+                                            title.font_weight(weight)
                                         }),
                                 )
-                                .when(container, |line| line.child(container_icon(colors.ink, &theme)))
-                                .when(remote, |line| line.child(ssh_icon(colors.ink, &theme)))
-                                .children(row_chip)
-                                .children(close)
+                                .children(hover)
+                                .children(row_chips(
+                                    [
+                                        chrome.then_some(GLOBE_ICON),
+                                        container.then_some(CONTAINER_ICON),
+                                        remote.then_some(SSH_ICON),
+                                    ],
+                                    row_chip.map(IntoElement::into_any_element),
+                                    badge.map(IntoElement::into_any_element),
+                                    colors,
+                                    &theme,
+                                ))
                                 .children(project()),
                         )
                         .children(bubble)
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph(letter.into_any_element(), amount, &theme)).child(corner_marks(
                                 lead_mark(*tone, &colors, &theme),
+                                chrome,
                                 container,
                                 remote,
                                 colors.ink,
@@ -1945,7 +2040,7 @@ impl SidebarView {
                 )
             }
             RowKind::Pane { entry, tone, note } if !entry.claude => {
-                let close = self.close_slot(index, None, &theme, cx).filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 base.tooltip(hover_card::tooltip(HoverCard {
                     title: entry.title.clone(),
                     status: Some(note.clone()),
@@ -1954,6 +2049,7 @@ impl SidebarView {
                     host: entry.host.remote_name().map(String::from),
                     folder: Some(display_path(&entry.cwd, std::env::home_dir().as_deref())),
                     files: None,
+                    chrome: false,
                 }))
                 .child(
                     lined(pill(None))
@@ -1979,9 +2075,9 @@ impl SidebarView {
                                     self.rename_field(RenameTarget::Pane(entry.leaf), &theme, cx)
                                         .unwrap_or_else(|| title(entry.title.clone())),
                                 )
+                                .children(hover)
                                 .when(!entry.host.is_local(), |line| line.child(ssh_icon(theme.tokens.muted, &theme)))
-                                .children(project())
-                                .children(close),
+                                .children(project()),
                         )
                         .when(amount > 0.0, |pill| {
                             let glyph = if entry.preview {
@@ -1997,6 +2093,7 @@ impl SidebarView {
                             pill.child(tile_glyph(glyph, amount, &theme)).child(corner_marks(
                                 None,
                                 false,
+                                false,
                                 !entry.host.is_local(),
                                 theme.tokens.muted,
                                 amount,
@@ -2007,7 +2104,7 @@ impl SidebarView {
             }
             RowKind::Pane { entry, tone, note } => {
                 let colors = theme.tone(*tone);
-                let close = self.close_slot(index, None, &theme, cx).filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 let card = HoverCard {
                     title: "New session".into(),
                     status: Some(note.clone()),
@@ -2016,24 +2113,38 @@ impl SidebarView {
                     host: entry.host.remote_name().map(String::from),
                     folder: Some(display_path(&entry.cwd, std::env::home_dir().as_deref())),
                     files: None,
+                    chrome: entry.session.as_ref().is_some_and(|session| self.chrome.contains(session)),
                 };
+                let chrome = card.chrome;
                 base.tooltip(hover_card::tooltip(card)).child(
                     lined(pill(colors.fill))
                         .when(sweeping(*tone, self.animate, true), |pill| {
-                            pill.relative().child(working_sweep(("sweep-row", index), px(RADIUS), &theme))
+                            pill.relative().child(working_sweep(
+                                ("sweep-row", index),
+                                px(RADIUS),
+                                &theme,
+                                sweep_strength(*tone),
+                            ))
                         })
                         .text_color(rgb(colors.ink))
                         .child(
                             line_content(faded)
                                 .children(lead_mark(*tone, &colors, &theme))
                                 .child(title("New session".into()))
-                                .when(!entry.host.is_local(), |line| line.child(ssh_icon(colors.ink, &theme)))
-                                .children(project())
-                                .children(close),
+                                .children(hover)
+                                .children(row_chips(
+                                    [chrome.then_some(GLOBE_ICON), None, (!entry.host.is_local()).then_some(SSH_ICON)],
+                                    None,
+                                    None,
+                                    colors,
+                                    &theme,
+                                ))
+                                .children(project()),
                         )
                         .when(amount > 0.0, |pill| {
                             pill.child(tile_glyph("N".into_any_element(), amount, &theme)).child(corner_marks(
                                 lead_mark(*tone, &colors, &theme),
+                                chrome,
                                 false,
                                 !entry.host.is_local(),
                                 colors.ink,
@@ -2044,7 +2155,7 @@ impl SidebarView {
                 )
             }
             RowKind::Tab { title: tab_title, panes, index: tab, first, .. } => {
-                let close = self.close_slot(index, None, &theme, cx).filter(|_| close_slot_shown(amount));
+                let hover = self.hover_buttons(index, &theme, cx).filter(|_| close_slot_shown(amount));
                 base.on_drag(
                     DraggedTab { first: *first, title: tab_title.clone() },
                     |dragged: &DraggedTab, _offset, _window, cx: &mut App| cx.new(|_| dragged.clone()),
@@ -2058,6 +2169,7 @@ impl SidebarView {
                         host: None,
                         folder: None,
                         files: None,
+                        chrome: false,
                     }))
                 })
                 .child(
@@ -2071,7 +2183,7 @@ impl SidebarView {
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
                                 .child(aside(format!("{panes} panes"), theme.tokens.muted))
-                                .children(close),
+                                .children(hover),
                         )
                         .when(amount > 0.0, |pill| {
                             // The pane count in a badge that fills with the accent as the column closes.
@@ -2273,6 +2385,14 @@ impl Render for DraggedProject {
 }
 
 /// Small rounded counters in the tones of a project's live sessions.
+/// The tone of a session or pane row.
+fn row_tone(row: &Row) -> Option<Tone> {
+    match &row.kind {
+        RowKind::Session { tone, .. } | RowKind::Pane { tone, .. } => Some(*tone),
+        _ => None,
+    }
+}
+
 /// The mark before a row's title: a ring for Closed, `↗` for Elsewhere, a pin for Unread, none for the other filled
 /// tones.
 fn lead_mark(tone: Tone, colors: &ToneColors, theme: &Theme) -> Option<gpui::Div> {
@@ -2283,6 +2403,9 @@ fn lead_mark(tone: Tone, colors: &ToneColors, theme: &Theme) -> Option<gpui::Div
             Some(div().flex_none().size(theme.ui(8.)).rounded_full().border_1().border_color(rgb(colors.dot)))
         }
         Lead::Arrow => Some(div().flex_none().w(theme.ui(10.)).text_color(rgb(colors.dot)).child("↗")),
+        Lead::Pause => {
+            Some(div().flex_none().child(svg().path(PAUSE_ICON).size(theme.ui(10.)).text_color(rgb(colors.dot))))
+        }
     }
 }
 
@@ -2416,6 +2539,7 @@ impl Render for SidebarView {
                                 host: None,
                                 folder: None,
                                 files: None,
+                                chrome: false,
                             }))
                             .child(svg().path(LAYERS_ICON).size(theme.ui(18.)).text_color(rgb(theme.tokens.muted)))
                             .child(
@@ -2483,6 +2607,7 @@ impl Render for SidebarView {
                                         host: None,
                                         folder: None,
                                         files: None,
+                                        chrome: false,
                                     }))
                                 })
                                 .child("⚙")
@@ -2569,6 +2694,7 @@ impl Render for SidebarView {
                                         host: None,
                                         folder: None,
                                         files: None,
+                                        chrome: false,
                                     }))
                                 })
                                 .child("⎇")
@@ -2721,6 +2847,7 @@ impl Render for SidebarView {
                             host: None,
                             folder: None,
                             files: None,
+                            chrome: false,
                         }))
                     })
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenRecents))),
@@ -2772,6 +2899,7 @@ impl Render for SidebarView {
                                             host: None,
                                             folder: None,
                                             files: None,
+                                            chrome: false,
                                         }))
                                     })
                                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -2817,7 +2945,18 @@ impl Render for SidebarView {
     }
 }
 
-/// Whether a row has its close button (and config badge) at this compact `amount`: not on a compact tile, where
+/// The weight of a session row's title: bold when marked as working on, else semibold while it needs input, else the
+/// default.
+fn title_weight(marked: bool, tone: Tone) -> Option<FontWeight> {
+    if marked { Some(FontWeight::BOLD) } else { (tone == Tone::NeedsInput).then_some(FontWeight::SEMIBOLD) }
+}
+
+/// A one-line hover card naming a button.
+fn tip(title: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    hover_card::tooltip(HoverCard { title: title.into(), ..HoverCard::default() })
+}
+
+/// Whether a row has its hover buttons (and config badge) at this compact `amount`: not on a compact tile, where
 /// they are invisible and must not take clicks.
 fn close_slot_shown(amount: f32) -> bool {
     amount <= 0.5
@@ -2833,6 +2972,23 @@ fn lerp(from: f32, to: f32, amount: f32) -> f32 {
     from + (to - from) * amount
 }
 
+/// The working-on border inside a marked row's pill: a 2.5 px edge in `color` and, inside it, a 1.5 px glow of the same
+/// color at a quarter strength.
+fn marked_rings(color: u32) -> [gpui::Div; 2] {
+    let ring = |inset: f32, width: f32, color: u32| {
+        div()
+            .absolute()
+            .top(px(inset))
+            .bottom(px(inset))
+            .left(px(inset))
+            .right(px(inset))
+            .rounded(px(RADIUS - inset))
+            .border(px(width))
+            .border_color(rgba(color))
+    };
+    [ring(0., 2.5, with_opacity(color, 1.)), ring(2.5, 1.5, with_opacity(color, 0.25))]
+}
+
 /// `color` (`0xRRGGBB`) at `opacity` (0..1) as `rgba` bits.
 fn with_opacity(color: u32, opacity: f32) -> u32 {
     (color << 8) | (opacity.clamp(0., 1.) * 255.).round() as u32
@@ -2846,10 +3002,11 @@ fn ring_insets(inset: f32, boxed: bool, amount: f32) -> (f32, f32) {
     (lerp(7.0 + inset, compact, amount), lerp(17.0, compact, amount))
 }
 
-/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right, the container and SSH
-/// icons top left. They fade in with `amount`.
+/// The marks a compact tile shows in its corners: the unread pin, closed ring or ↗ top right (`lead`), the Chrome,
+/// container and SSH icons top left. They fade in with `amount`.
 fn corner_marks(
     lead: Option<gpui::Div>,
+    chrome: bool,
     container: bool,
     ssh: bool,
     ink: u32,
@@ -2872,6 +3029,7 @@ fn corner_marks(
                 .flex()
                 .flex_row()
                 .gap(px(2.))
+                .when(chrome, |icons| icons.child(globe_icon(ink, theme).size(theme.ui(10.))))
                 .when(container, |icons| icons.child(container_icon(ink, theme).size(theme.ui(10.))))
                 .when(ssh, |icons| icons.child(ssh_icon(ink, theme).size(theme.ui(10.)))),
         )
@@ -2882,27 +3040,46 @@ fn chip_colors(colors: ToneColors, surface: u32) -> (u32, u32) {
     (colors.ink, colors.fill.unwrap_or(surface))
 }
 
-/// The file chip of a session row: a filled file glyph for a new file. A click opens its preview.
+/// A sidebar row's chips after its title, 3 px apart: the quiet Chrome, dev container and SSH chips (`quiet`, each
+/// `Some` when shown), then the file chip and the config badge. `None` when the row has none, so an
+/// empty group adds no gap after the title.
+fn row_chips(
+    quiet: [Option<&'static str>; 3],
+    file: Option<AnyElement>,
+    badge: Option<AnyElement>,
+    colors: ToneColors,
+    theme: &Theme,
+) -> Option<gpui::Div> {
+    let fill = colors.fill.unwrap_or(theme.tokens.surface);
+    let chips: Vec<AnyElement> = quiet
+        .into_iter()
+        .flatten()
+        .map(|icon| quiet_chip(icon, colors.ink, fill, theme).into_any_element())
+        .chain(file)
+        .chain(badge)
+        .collect();
+    (!chips.is_empty()).then(|| div().flex_none().flex().items_center().gap(theme.ui(ROW_CHIP_GAP)).children(chips))
+}
+
+/// The file chip of a session row: a dark file glyph on a light square (the theme's text color), the same on every
+/// row color. A click opens its preview.
 fn file_chip_element(
     index: usize,
     leaf: NodeId,
-    colors: ToneColors,
     theme: &Theme,
     cx: &mut Context<SidebarView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (background, glyph) = chip_colors(colors, theme.tokens.surface);
     div()
         .id(("file-chip", index))
         .flex_none()
-        .h(theme.ui(16.))
-        .w(theme.ui(18.))
+        .size(theme.ui(ROW_CHIP))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(RADIUS_TINY))
+        .rounded(px(RADIUS_TILE))
         .cursor_pointer()
-        .bg(rgb(background))
-        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(11.)).text_color(rgb(glyph)))
+        .bg(rgb(theme.tokens.text))
+        .child(svg().path(FILE_ICON).flex_none().size(theme.ui(ROW_CHIP_GLYPH)).text_color(rgb(theme.tokens.surface)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |_, _: &MouseDownEvent, _, cx| {
@@ -2971,6 +3148,14 @@ fn applied_filter(text: &str, amount: f32) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marked_title_is_bold_even_when_it_needs_input() {
+        assert_eq!(title_weight(true, Tone::NeedsInput), Some(FontWeight::BOLD));
+        assert_eq!(title_weight(true, Tone::Idle), Some(FontWeight::BOLD));
+        assert_eq!(title_weight(false, Tone::NeedsInput), Some(FontWeight::SEMIBOLD));
+        assert_eq!(title_weight(false, Tone::Working), None);
+    }
 
     #[test]
     fn compact_tiles_have_no_close_slot_and_the_list_does_not_feed_the_hosts_fold() {

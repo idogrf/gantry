@@ -15,6 +15,7 @@ mod git_state;
 mod hover_card;
 pub mod launcher_view;
 mod pane_drag;
+mod pdf_renderer;
 mod preview_dir;
 mod preview_markdown;
 mod preview_view;

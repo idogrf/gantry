@@ -1,5 +1,6 @@
 use super::{
-    DevContainerOpen, DialogAction, OpenDialog, OpenLauncher, OpenRecents, OpenSettings, RenameStage, WorkspaceView,
+    DevContainerOpen, DialogAction, OpenDialog, OpenLauncher, OpenRecents, OpenSettings, Restart, RestartStage,
+    WorkspaceView,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -150,16 +151,14 @@ impl WorkspaceView {
             .into_iter()
             .filter_map(|id| {
                 let leaf = self.workspace.leaves.get(&id).filter(|leaf| leaf.pane.is_some())?;
-                let status = leaf
-                    .session
-                    .as_deref()
-                    .and_then(|session| sessions.get(&leaf.host, session))
-                    .and_then(|info| info.status.as_ref());
+                let info = leaf.session.as_deref().and_then(|session| sessions.get(&leaf.host, session));
+                let status = info.and_then(|info| info.status.as_ref());
+                let shell = info.is_some_and(|info| info.shell);
                 Some(OpenPane {
                     host: leaf.host.clone(),
                     cwd: leaf.launch.cwd.clone(),
                     claude: leaf.launch.is_claude(),
-                    tone: status_tone(status, self.unseen_of(id)),
+                    tone: status_tone(status, shell, self.unseen_of(id)),
                 })
             })
             .collect();
@@ -300,7 +299,40 @@ impl WorkspaceView {
                     && let Some(client) = self.client(&key.host)
                 {
                     client.kill(key.pane);
-                    self.renames.insert(leaf, RenameStage::Stopping(name));
+                    self.restarts.insert(leaf, RestartStage::Stopping(Restart::Rename(name)));
+                }
+            }
+            DialogAction::ChromeRestart { leaf, on } => {
+                let entry = self.workspace.leaves.get(&leaf);
+                let (key, session) =
+                    (entry.and_then(|entry| entry.key()), entry.and_then(|entry| entry.session.clone()));
+                if index == 0
+                    && let (Some(key), Some(session)) = (key, session)
+                    && let Some(client) = self.client(&key.host)
+                {
+                    client.kill(key.pane);
+                    self.restarts.insert(leaf, RestartStage::Stopping(Restart::Chrome(on)));
+                    // Saved before the stop, so a quit before the exit still resumes it as asked.
+                    self.workspace.set_chrome(&session, on);
+                    self.save(cx);
+                    self.sync_panes(cx);
+                }
+            }
+            DialogAction::Pause { leaf } => {
+                let key = self.workspace.leaves.get(&leaf).and_then(|entry| entry.key());
+                if index == 1
+                    && let Some(key) = key
+                    && self.client(&key.host).is_some()
+                {
+                    // Saved before the stop, so a quit before the exit still finds it paused.
+                    self.workspace.set_paused(leaf, true);
+                    self.save(cx);
+                    if self.unseen.remove(&leaf).is_some() {
+                        self.sync_unseen(cx);
+                    }
+                    if let Some(client) = self.client(&key.host) {
+                        client.kill(key.pane);
+                    }
                 }
             }
             DialogAction::TakeOver { host, session, target } => {
@@ -416,6 +448,7 @@ impl WorkspaceView {
                 .map(|tint| tint.value(theme.preset))
                 .or_else(|| self.leaf_project_color(*leaf, cx)),
             ColorTarget::Project(root) => theme.project(root),
+            ColorTarget::MarkedBorder => cx.global::<SettingsStore>().settings().marked_border,
             ColorTarget::Status(tone) => {
                 let fills = &cx.global::<SettingsStore>().settings().status_fills;
                 let stored = match tone {
@@ -442,6 +475,10 @@ impl WorkspaceView {
                     ColorTarget::Project(root) => SettingsStore::update(cx, |settings| {
                         settings.project_colors.folders.insert(root.clone(), *tint);
                     }),
+                    ColorTarget::MarkedBorder => {
+                        let color = Some(tint.value(crate::theme::theme(cx).preset));
+                        SettingsStore::update(cx, |settings| settings.marked_border = color);
+                    }
                     ColorTarget::Status(tone) => {
                         let fill = Some(tint.value(crate::theme::theme(cx).preset));
                         SettingsStore::update(cx, |settings| {
@@ -652,6 +689,7 @@ impl WorkspaceView {
                     SettingsEvent::CancelUpdate => this.cancel_self_update(cx),
                     SettingsEvent::RestartToUpdate => this.restart_and_update(cx),
                     SettingsEvent::CustomColor(tone) => this.show_color_picker(ColorTarget::Status(*tone), window, cx),
+                    SettingsEvent::CustomMarkedBorder => this.show_color_picker(ColorTarget::MarkedBorder, window, cx),
                     SettingsEvent::HostRenamed { from, to, reconnect } => {
                         this.host_renamed(&HostId::named(from), &HostId::named(to), *reconnect, window, cx)
                     }

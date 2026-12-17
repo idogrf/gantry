@@ -25,8 +25,8 @@ use crate::launcher_view::{FolderRow, star};
 use crate::pane_drag::{DraggedFile, DraggedPane};
 use crate::settings_store::SettingsStore;
 use crate::theme::{
-    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, pane_marker, pin_icon, side_line, ssh_icon,
-    sweeping, theme, working_sweep,
+    RADIUS, RADIUS_LARGE, RADIUS_SMALL, Theme, container_icon, dir_badge, globe_icon, pane_marker, pin_icon, side_line,
+    ssh_icon, sweep_strength, sweeping, theme, working_sweep,
 };
 
 impl WorkspaceView {
@@ -56,8 +56,16 @@ impl WorkspaceView {
                 None => label.to_string(),
             };
             let title = if can_split { title } else { format!("{title} ({MAX_PANES_PER_TAB} panes max)") };
-            let card =
-                HoverCard { title, status: None, dir: None, container: false, host: None, folder: None, files: None };
+            let card = HoverCard {
+                title,
+                status: None,
+                dir: None,
+                container: false,
+                host: None,
+                folder: None,
+                files: None,
+                chrome: false,
+            };
             div()
                 .id((label, index))
                 .flex_none()
@@ -100,6 +108,7 @@ impl WorkspaceView {
             host: None,
             folder: None,
             files: None,
+            chrome: false,
         };
         let danger = theme.tokens.danger;
         div()
@@ -413,10 +422,13 @@ impl WorkspaceView {
                     .map_or_else(|| view.as_ref().map_or_else(String::new, |view| view.read(cx).title()), String::from);
                 let status = self.workspace.leaf_status(leaf, self.sidebar.read(cx).sessions()).cloned();
                 let title = if status.is_some() { without_claude_glyph(&title).to_string() } else { title };
+                let shell = self.workspace.leaf_shell(leaf, self.sidebar.read(cx).sessions());
                 let unseen = self.unseen_of(leaf);
                 let offline = self.leaf_offline(leaf);
+                let paused = self.workspace.is_paused(leaf);
                 let container = self.workspace.leaves.get(&leaf).is_some_and(|entry| entry.launch.container.is_some());
                 let host = self.workspace.leaves.get(&leaf).and_then(|leaf| leaf.host.remote_name().map(String::from));
+                let chrome = self.leaf_chrome(leaf);
                 let dir = self.leaf_dir_badge(leaf, cx);
                 let project = self.leaf_project_color(leaf, cx);
                 let marker = self.workspace.leaf_color(leaf).map(|tint| tint.value(theme.preset));
@@ -500,10 +512,13 @@ impl WorkspaceView {
                                                 leaf,
                                                 title,
                                                 status,
+                                                shell,
                                                 unseen,
                                                 offline,
+                                                paused,
                                                 animate,
                                                 container,
+                                                chrome,
                                                 host,
                                                 dir,
                                                 folder,
@@ -622,10 +637,13 @@ fn pane_header(
     leaf: NodeId,
     title: String,
     status: Option<SessionStatus>,
+    shell: bool,
     unseen: Unseen,
     offline: bool,
+    paused: bool,
     animate: bool,
     container: bool,
+    chrome: bool,
     host: Option<String>,
     dir: Option<DirBadge>,
     folder: Option<String>,
@@ -635,9 +653,9 @@ fn pane_header(
     git_chip: Option<gpui::Stateful<Div>>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let tone = leaf_tone(status.as_ref(), unseen, offline);
+    let tone = leaf_tone(status.as_ref(), shell, unseen, offline, paused);
     let colors = tone.map(|tone| theme.tone(tone));
-    let pin = (!offline && status_tone(status.as_ref(), unseen) == Tone::Unread)
+    let pin = (!offline && status_tone(status.as_ref(), shell, unseen) == Tone::Unread)
         .then(|| pin_icon(colors.map_or(theme.tokens.text, |colors| colors.dot), theme));
     let sweep = tone.is_some_and(|tone| sweeping(tone, animate, true));
     let card = HoverCard {
@@ -648,6 +666,7 @@ fn pane_header(
         host: host.clone(),
         folder,
         files: None,
+        chrome,
     };
     div()
         .id(("pane-header", index))
@@ -670,7 +689,9 @@ fn pane_header(
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgb(colors.and_then(|colors| colors.fill).unwrap_or(theme.tokens.raised)))
         .text_color(rgb(colors.map_or(theme.tokens.text, |colors| colors.ink)))
-        .when(sweep, |header| header.child(working_sweep(("sweep-pane", index), px(RADIUS_SMALL), theme)))
+        .when_some(tone.filter(|_| sweep), |header, tone| {
+            header.child(working_sweep(("sweep-pane", index), px(RADIUS_SMALL), theme, sweep_strength(tone)))
+        })
         .when_some(project, |header, color| header.child(side_line(color, theme)))
         .when_some(marker, |header, color| {
             header.child(pane_marker(color, if project.is_some() { 12. } else { 4. }, theme))
@@ -679,6 +700,7 @@ fn pane_header(
         .child(div().flex_1().min_w_0().truncate().child(title))
         .children(items_button)
         .children(git_chip)
+        .when(chrome, |header| header.child(globe_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme)))
         .when(container, |header| {
             header.child(container_icon(colors.map_or(theme.tokens.text, |colors| colors.ink), theme))
         })
@@ -708,7 +730,16 @@ pub(super) fn items_button_element(
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<Div> {
     let accent = theme.tokens.accent;
-    let card = HoverCard { title, status: None, dir: None, container: false, host: None, folder: None, files: None };
+    let card = HoverCard {
+        title,
+        status: None,
+        dir: None,
+        container: false,
+        host: None,
+        folder: None,
+        files: None,
+        chrome: false,
+    };
     let button = div()
         .id(id)
         .relative()

@@ -25,6 +25,8 @@ rodio.workspace = true
 ureq = "3.4.2"
 sha2 = "0.10"
 directories.workspace = true
+# The frame type of GPUI's `RenderImage` (GPUI already depends on it; no features of our own).
+image = { version = "0.25", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }

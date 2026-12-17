@@ -10,6 +10,9 @@ pub(crate) const CONTAINER_ICON: &str = "icons/container.svg";
 /// The SSH host icon (two stacked servers), drawn by `theme::ssh_icon`.
 pub(crate) const SSH_ICON: &str = "icons/ssh.svg";
 
+/// The Chrome session icon (a globe), drawn by `theme::globe_icon`.
+pub(crate) const GLOBE_ICON: &str = "icons/globe.svg";
+
 /// The folder browser's folder icon, drawn by `launcher_view`.
 pub(crate) const FOLDER_ICON: &str = "icons/folder.svg";
 
@@ -24,6 +27,12 @@ pub(crate) const LAYERS_ICON: &str = "icons/layers.svg";
 
 /// The close pane button's icon (an X).
 pub(crate) const CLOSE_ICON: &str = "icons/close.svg";
+
+/// The pause button's icon (two bars), also the mark of a paused row, drawn by `sidebar_view`.
+pub(crate) const PAUSE_ICON: &str = "icons/pause.svg";
+
+/// The resume button's icon (a triangle pointing right), drawn by `sidebar_view`.
+pub(crate) const PLAY_ICON: &str = "icons/play.svg";
 
 /// The jump to bottom chip's icon (an arrow pointing down), drawn by `terminal_view`.
 pub(crate) const ARROW_DOWN_ICON: &str = "icons/arrow-down.svg";
@@ -81,10 +90,13 @@ impl AssetSource for Assets {
         let bytes: Option<&'static [u8]> = match path {
             CONTAINER_ICON => Some(include_bytes!("../assets/icons/container.svg")),
             SSH_ICON => Some(include_bytes!("../assets/icons/ssh.svg")),
+            GLOBE_ICON => Some(include_bytes!("../assets/icons/globe.svg")),
             FOLDER_ICON => Some(include_bytes!("../assets/icons/folder.svg")),
             SPLIT_RIGHT_ICON => Some(include_bytes!("../assets/icons/split-right.svg")),
             SPLIT_DOWN_ICON => Some(include_bytes!("../assets/icons/split-down.svg")),
             CLOSE_ICON => Some(include_bytes!("../assets/icons/close.svg")),
+            PAUSE_ICON => Some(include_bytes!("../assets/icons/pause.svg")),
+            PLAY_ICON => Some(include_bytes!("../assets/icons/play.svg")),
             LAYERS_ICON => Some(include_bytes!("../assets/icons/layers.svg")),
             ARROW_DOWN_ICON => Some(include_bytes!("../assets/icons/arrow-down.svg")),
             CHEVRON_DOWN_ICON => Some(include_bytes!("../assets/icons/chevron-down.svg")),
@@ -111,9 +123,12 @@ impl AssetSource for Assets {
         Ok(vec![
             CONTAINER_ICON.into(),
             SSH_ICON.into(),
+            GLOBE_ICON.into(),
             SPLIT_RIGHT_ICON.into(),
             SPLIT_DOWN_ICON.into(),
             CLOSE_ICON.into(),
+            PAUSE_ICON.into(),
+            PLAY_ICON.into(),
             LAYERS_ICON.into(),
             ARROW_DOWN_ICON.into(),
             CHEVRON_DOWN_ICON.into(),
@@ -149,6 +164,7 @@ mod tests {
             INFO_ICON,
             RESET_ICON,
             COPY_ICON,
+            GLOBE_ICON,
         ] {
             let bytes = Assets.load(icon).unwrap().expect("embedded");
             assert!(std::str::from_utf8(&bytes).unwrap().starts_with("<svg"), "{icon}");

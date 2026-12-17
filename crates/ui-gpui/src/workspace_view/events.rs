@@ -1,4 +1,4 @@
-use super::{DialogAction, RenameStage, WorkspaceView};
+use super::{DialogAction, Restart, RestartStage, WorkspaceView};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -50,13 +50,32 @@ impl WorkspaceView {
                 }
                 ClientEvent::Exited { pane, code } => {
                     if let Some(leaf) = self.workspace.pane_exited(&PaneKey::new(host.clone(), *pane)) {
-                        self.slots[&leaf].view.update(cx, |view, cx| view.exited(Some(*code), cx));
+                        let paused = self.workspace.is_paused(leaf);
+                        self.slots[&leaf].view.update(cx, |view, cx| view.ended(Some(*code), paused, cx));
                         self.save(cx);
-                        match self.renames.remove(&leaf) {
-                            Some(RenameStage::Stopping(name)) => self.restart_named(leaf, name, window, cx),
-                            Some(RenameStage::Started(at)) if *code != 0 && at.elapsed() < Duration::from_secs(3) => {
-                                let spec = dialogs::rename_failed(host.remote_name());
-                                self.open_dialog(spec, DialogAction::Ack, window, cx);
+                        match self.restarts.remove(&leaf) {
+                            Some(RestartStage::Stopping(restart)) => self.restart_leaf(leaf, restart, window, cx),
+                            Some(RestartStage::Started(at, restart))
+                                if *code != 0 && at.elapsed() < Duration::from_secs(3) =>
+                            {
+                                match restart {
+                                    Restart::Rename(_) => {
+                                        let spec = dialogs::rename_failed(host.remote_name());
+                                        self.open_dialog(spec, DialogAction::Ack, window, cx);
+                                    }
+                                    // Claude refused `--chrome`: the session goes back to plain resumes.
+                                    Restart::Chrome(true) => {
+                                        if let Some(session) = self.workspace.leaves[&leaf].session.clone()
+                                            && self.workspace.set_chrome(&session, false)
+                                        {
+                                            self.save(cx);
+                                            self.sync_panes(cx);
+                                        }
+                                        let spec = dialogs::chrome_failed(host.remote_name());
+                                        self.open_dialog(spec, DialogAction::Ack, window, cx);
+                                    }
+                                    Restart::Chrome(false) => {}
+                                }
                             }
                             _ => {}
                         }
@@ -294,7 +313,8 @@ impl WorkspaceView {
         for session in sessions {
             let SessionState::Managed { pane } = session.state else { continue };
             let Some(leaf) = self.workspace.leaf_for_pane(&PaneKey::new(host.clone(), pane)) else { continue };
-            if status_tone(session.status.as_ref(), Unseen::No) != Tone::Idle && self.workspace.set_unread(leaf, false)
+            if status_tone(session.status.as_ref(), session.shell, Unseen::No) != Tone::Idle
+                && self.workspace.set_unread(leaf, false)
             {
                 self.unseen.remove(&leaf);
                 changed = true;
@@ -309,6 +329,10 @@ impl WorkspaceView {
     /// Raise `alert` on the channels the settings allow for its pane (badge, notification, sound).
     fn raise(&mut self, alert: Alert, window: &mut Window, cx: &mut Context<Self>) {
         let Some(leaf) = self.workspace.leaf_for_pane(&alert.pane) else { return };
+        // The user paused it: its Claude may report Idle while it stops, which is no result to announce.
+        if self.workspace.leaves[&leaf].paused {
+            return;
+        }
         let settings = cx.global::<SettingsStore>().settings().clone();
         let visible = self.workspace.is_visible(leaf);
         let channels = alert_channels(

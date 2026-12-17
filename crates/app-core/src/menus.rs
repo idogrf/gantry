@@ -57,12 +57,22 @@ pub enum MenuAction {
     MarkUnread(NodeId),
     /// Remove a pane's unread mark (its tab and row go back to the session's own color).
     MarkRead(NodeId),
+    /// Mark a pane as working on (bold title and a border on its sidebar row).
+    MarkWorkingOn(NodeId),
+    /// Remove a pane's working-on mark.
+    UnmarkWorkingOn(NodeId),
     /// Rename a shell pane.
     RenamePane(NodeId),
     /// Rename a tab.
     RenameTab(usize),
+    /// Restart a running Claude pane with `--chrome`, kept for its session.
+    RestartWithChrome(NodeId),
+    /// Restart a running Claude pane without Chrome.
+    RestartWithoutChrome(NodeId),
     /// Close one pane.
     ClosePane(NodeId),
+    /// Pause the Claude pane `leaf` (after a confirm): stop it and keep the pane.
+    Pause(NodeId),
     /// Open (or show) the preview pane that follows the Claude pane `leaf`.
     OpenPreview(NodeId),
     /// Make a sent file the active tab of the preview pane `leaf`.
@@ -167,6 +177,8 @@ pub enum ColorTarget {
     Project(PathBuf),
     /// A status fill in Settings, by its tone.
     Status(Tone),
+    /// The working-on border in Settings.
+    MarkedBorder,
 }
 
 /// One pickable menu entry.
@@ -216,6 +228,10 @@ pub struct MenuContext {
     pub project_color: Option<Option<Tint>>,
     /// The pane the menu is for and its own color: `None` = no "Tab color" menu.
     pub pane_color: Option<(NodeId, Option<Tint>)>,
+    /// The pane a sidebar row can mark as working on and whether it is marked: `None` = no such entry.
+    pub working_on: Option<(NodeId, bool)>,
+    /// The running Claude pane and whether its session has Chrome: `None` = no Chrome entry (no known session).
+    pub chrome: Option<(NodeId, bool)>,
 }
 
 impl MenuContext {
@@ -239,6 +255,8 @@ impl MenuContext {
                 .enabled
                 .then(|| settings.project_colors.folders.get(folder).copied()),
             pane_color: None,
+            working_on: None,
+            chrome: None,
         }
     }
 }
@@ -471,6 +489,42 @@ pub fn middle_click(row: &Row) -> Option<MenuAction> {
     }
 }
 
+/// "Mark as working on", or "Unmark" for a marked pane; only where the context names a markable pane.
+fn working_on_item(context: &MenuContext) -> Option<MenuItem> {
+    let (leaf, marked) = context.working_on?;
+    Some(if marked {
+        entry("Unmark", MenuAction::UnmarkWorkingOn(leaf))
+    } else {
+        entry("Mark as working on", MenuAction::MarkWorkingOn(leaf))
+    })
+}
+
+/// The action of the button beside a row's × on hover: Pause on a live Gantry Claude row, Resume on a paused one,
+/// none for every other row (shells, previews, sessions outside Gantry, ended or away panes, headings).
+pub fn hover_action(row: &Row) -> Option<MenuAction> {
+    match &row.kind {
+        RowKind::Session { tone: Tone::Paused, leaf: Some(leaf), .. } => Some(MenuAction::Continue(*leaf)),
+        RowKind::Pane { tone: Tone::Paused, entry, .. } => Some(MenuAction::Continue(entry.leaf)),
+        RowKind::Session { session, tone, leaf: Some(leaf), .. }
+            if matches!(session.state, SessionState::Managed { .. }) && *tone != Tone::Closed =>
+        {
+            Some(MenuAction::Pause(*leaf))
+        }
+        RowKind::Pane { entry, .. } if entry.claude && !entry.ended && !entry.offline && !entry.preview => {
+            Some(MenuAction::Pause(entry.leaf))
+        }
+        _ => None,
+    }
+}
+
+/// "Restart with Chrome" / "Restart without Chrome" for a running Claude pane whose session is known.
+fn chrome_item(context: &MenuContext) -> Option<MenuItem> {
+    context.chrome.map(|(leaf, on)| match on {
+        true => entry("Restart without Chrome", MenuAction::RestartWithoutChrome(leaf)),
+        false => entry("Restart with Chrome", MenuAction::RestartWithChrome(leaf)),
+    })
+}
+
 /// "Mark as read" for an unread pane, "Mark as unread" for an idle one.
 fn read_mark_item(leaf: NodeId, unread: bool) -> MenuItem {
     if unread {
@@ -512,7 +566,7 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
                         items.push(MenuItem::Separator);
                     }
                 }
-                (SessionState::Closed, Some(leaf)) if *tone == Tone::Closed => {
+                (SessionState::Closed, Some(leaf)) if matches!(tone, Tone::Closed | Tone::Paused) => {
                     items.push(accented("Resume conversation", MenuAction::Continue(*leaf)));
                     items.push(MenuItem::Separator);
                 }
@@ -529,6 +583,7 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
             ) {
                 items.push(entry("Open preview", MenuAction::OpenPreview(*leaf)));
             }
+            items.extend(working_on_item(context));
             items.extend(pane_color_menu(context));
             items.push(entry("Copy session id", MenuAction::Copy(session.id.clone())));
             items.extend(folder_items(&session.cwd, vscode, &session.host));
@@ -537,12 +592,14 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
                 // A Closed tone with a Managed state: its host is away or its pane ended, the list not caught up.
                 if matches!(session.state, SessionState::Managed { .. }) && *tone != Tone::Closed {
                     items.push(entry("Rename…", MenuAction::RenamePane(*leaf)));
+                    items.extend(chrome_item(context));
                 }
                 items.push(MenuItem::Separator);
                 items.push(close_item(*leaf, alone));
             }
         }
         RowKind::Pane { entry: pane, .. } if pane.preview => {
+            items.extend(working_on_item(context));
             items.extend(pane_color_menu(context));
             items.extend(remove_from_project_item(row, pane.leaf));
             items.push(MenuItem::Separator);
@@ -553,8 +610,13 @@ pub fn row_menu(row: &Row, alone: &dyn Fn(NodeId) -> bool, context: &MenuContext
             match (pane.claude, pane.ended) {
                 (true, true) => items.push(accented("Resume conversation", MenuAction::Continue(pane.leaf))),
                 (true, false) if pane.offline => {}
+                (true, false) => {
+                    items.push(entry("Rename…", MenuAction::RenamePane(pane.leaf)));
+                    items.extend(chrome_item(context));
+                }
                 _ => items.push(entry("Rename…", MenuAction::RenamePane(pane.leaf))),
             }
+            items.extend(working_on_item(context));
             items.extend(pane_color_menu(context));
             items.push(MenuItem::Separator);
             if let Some(id) = &pane.session {
@@ -704,7 +766,7 @@ mod tests {
             .enumerate()
             .map(|(n, name)| (name.to_string(), n == 0, remembered == Some(n)))
             .collect();
-        MenuContext { dirs, project_color: None, pane_color: None }
+        MenuContext { dirs, project_color: None, pane_color: None, working_on: None, chrome: None }
     }
 
     fn submenu_labels(items: &[MenuItem]) -> Vec<String> {
@@ -718,6 +780,7 @@ mod tests {
     fn session(state: SessionState) -> SessionInfo {
         SessionInfo {
             sent_files: Vec::new(),
+            shell: false,
             id: "s1".into(),
             cwd: "/r/app".into(),
             title: "t".into(),
@@ -752,6 +815,8 @@ mod tests {
             color: None,
             project: None,
             preview: false,
+            marked: false,
+            paused: false,
         };
         Row::new(RowKind::Pane { entry, tone: if ended { Tone::Closed } else { Tone::Idle }, note: String::new() })
     }
@@ -951,6 +1016,47 @@ mod tests {
         );
         let MenuItem::Entry(last) = items.last().unwrap() else { panic!() };
         assert_eq!(last.action, MenuAction::CloseTab(2));
+    }
+
+    #[test]
+    fn hover_action_pauses_only_live_gantry_claude_rows() {
+        let running = SessionState::Managed { pane: 1 };
+        assert_eq!(hover_action(&session_row(running, Tone::Idle, Some(4))), Some(MenuAction::Pause(4)));
+        assert_eq!(hover_action(&session_row(running, Tone::Working, Some(4))), Some(MenuAction::Pause(4)));
+        assert_eq!(hover_action(&session_row(running, Tone::Closed, Some(4))), None, "host away or ended");
+        assert_eq!(hover_action(&session_row(SessionState::Closed, Tone::Closed, Some(4))), None);
+        let external = session_row(SessionState::External { pid: Some(9) }, Tone::Elsewhere, None);
+        assert_eq!(hover_action(&external), None);
+        assert_eq!(hover_action(&pane_row(true, false)), Some(MenuAction::Pause(7)));
+        assert_eq!(hover_action(&pane_row(false, false)), None, "a shell");
+        assert_eq!(hover_action(&pane_row(true, true)), None, "ended");
+        let mut offline = pane_row(true, false);
+        let mut preview = pane_row(true, false);
+        if let (RowKind::Pane { entry: away, .. }, RowKind::Pane { entry: shown, .. }) =
+            (&mut offline.kind, &mut preview.kind)
+        {
+            away.offline = true;
+            shown.preview = true;
+        }
+        assert_eq!(hover_action(&offline), None, "host away");
+        assert_eq!(hover_action(&preview), None, "a preview pane");
+    }
+
+    #[test]
+    fn a_paused_row_hovers_resume() {
+        let row = session_row(SessionState::Closed, Tone::Paused, Some(4));
+        assert_eq!(hover_action(&row), Some(MenuAction::Continue(4)));
+        let items = row_menu(&row, ALONE, &MenuContext::default()).unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MenuItem::Entry(entry) if entry.label == "Resume conversation" && entry.action == MenuAction::Continue(4)
+        )));
+        let mut pane = pane_row(true, true);
+        if let RowKind::Pane { entry, tone, .. } = &mut pane.kind {
+            entry.paused = true;
+            *tone = Tone::Paused;
+        }
+        assert_eq!(hover_action(&pane), Some(MenuAction::Continue(7)));
     }
 
     #[test]
@@ -1227,9 +1333,47 @@ mod tests {
     }
 
     #[test]
+    fn chrome_item_follows_the_context() {
+        let with = |chrome| MenuContext { chrome, ..MenuContext::default() };
+        let after_rename = |row: &Row, chrome| {
+            let items = row_menu(row, ALONE, &with(chrome)).unwrap();
+            let names = labels(&items);
+            let at = names.iter().position(|label| label == "Rename…").unwrap();
+            let MenuItem::Entry(next) = &items[at + 1] else { panic!("{names:?}") };
+            (next.label.clone(), next.action.clone())
+        };
+        let live_session = session_row(SessionState::Managed { pane: 1 }, Tone::Idle, Some(7));
+        for row in [&pane_row(true, false), &live_session] {
+            assert_eq!(
+                after_rename(row, Some((7, false))),
+                ("Restart with Chrome".to_string(), MenuAction::RestartWithChrome(7))
+            );
+            assert_eq!(
+                after_rename(row, Some((7, true))),
+                ("Restart without Chrome".to_string(), MenuAction::RestartWithoutChrome(7))
+            );
+            assert!(!labels(&row_menu(row, ALONE, &with(None)).unwrap()).iter().any(|label| label.contains("Chrome")));
+        }
+        let mut offline = pane_row(true, false);
+        if let RowKind::Pane { entry, .. } = &mut offline.kind {
+            entry.offline = true;
+        }
+        for row in [pane_row(true, true), offline, pane_row(false, false)] {
+            let names = labels(&row_menu(&row, ALONE, &with(Some((7, false)))).unwrap());
+            assert!(!names.iter().any(|label| label.contains("Chrome")), "{names:?}");
+        }
+    }
+
+    #[test]
     fn the_dir_submenu_needs_two_dirs_and_a_host_folder() {
         let live = session_row(SessionState::Managed { pane: 1 }, Tone::Idle, Some(4));
-        let one = MenuContext { dirs: vec![("Default".into(), true, false)], project_color: None, pane_color: None };
+        let one = MenuContext {
+            dirs: vec![("Default".into(), true, false)],
+            project_color: None,
+            pane_color: None,
+            working_on: None,
+            chrome: None,
+        };
         assert!(submenu_labels(&project_menu(Path::new("/r/app"), None, &one)).is_empty());
         let items = project_menu(Path::new("/r/app"), None, &two_dirs(None));
         assert_eq!(labels(&items)[..3], ["New Claude here", "New Claude here with ▸", "New terminal here"]);
@@ -1313,6 +1457,39 @@ mod tests {
             MenuItem::Submenu { label, items } if label == "Tab color" => Some(items.as_slice()),
             _ => None,
         })
+    }
+
+    fn action_of<'a>(items: &'a [MenuItem], label: &str) -> Option<&'a MenuAction> {
+        items.iter().find_map(|item| match item {
+            MenuItem::Entry(entry) if entry.label == label => Some(&entry.action),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_markable_row_offers_mark_as_working_on() {
+        let off = MenuContext { working_on: Some((7, false)), ..MenuContext::default() };
+        let on = MenuContext { working_on: Some((7, true)), ..MenuContext::default() };
+        let managed = SessionState::Managed { pane: 1 };
+        for row in [pane_row(false, false), pane_row(true, true), session_row(managed, Tone::Working, Some(7))] {
+            let items = row_menu(&row, ALONE, &off).unwrap();
+            assert_eq!(action_of(&items, "Mark as working on"), Some(&MenuAction::MarkWorkingOn(7)));
+            assert_eq!(action_of(&items, "Unmark"), None);
+            let items = row_menu(&row, ALONE, &on).unwrap();
+            assert_eq!(action_of(&items, "Unmark"), Some(&MenuAction::UnmarkWorkingOn(7)));
+            assert_eq!(action_of(&items, "Mark as working on"), None);
+        }
+    }
+
+    #[test]
+    fn rows_without_a_pane_offer_no_working_on_entry() {
+        let none = MenuContext::default();
+        let external = session_row(SessionState::External { pid: Some(3) }, Tone::Elsewhere, None);
+        for row in [pane_row(false, false), external] {
+            let items = row_menu(&row, ALONE, &none).unwrap_or_default();
+            assert_eq!(action_of(&items, "Mark as working on"), None);
+            assert_eq!(action_of(&items, "Unmark"), None);
+        }
     }
 
     #[test]

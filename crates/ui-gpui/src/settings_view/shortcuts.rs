@@ -302,6 +302,7 @@ impl SettingsView {
                     host: None,
                     folder: None,
                     files: None,
+                    chrome: false,
                 };
                 key.tooltip(hover_card::tooltip(card)).child(warn_mark(theme))
             })

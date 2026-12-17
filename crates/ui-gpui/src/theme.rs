@@ -8,7 +8,7 @@ use app_core::session_tree::Tone;
 use std::path::Path;
 
 use app_core::settings::{ProjectColors, StatusFills};
-use app_core::theme_colors::{Preset, Tokens, ToneColors, terminal_palette, tone_colors};
+use app_core::theme_colors::{Preset, Tokens, ToneColors, mix, terminal_palette, tone_colors};
 use app_core::workspace::DirBadge;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Div, ElementId, FontWeight, Global, Hsla, IntoElement, ParentElement,
@@ -17,7 +17,7 @@ use gpui::{
 
 use preview_doc::highlight::Token;
 
-use crate::assets::{CONTAINER_ICON, PIN_ICON, SSH_ICON};
+use crate::assets::{CONTAINER_ICON, GLOBE_ICON, PIN_ICON, SSH_ICON};
 
 /// The colors and sizes views draw with, a GPUI global replaced whenever the settings change.
 #[derive(Clone)]
@@ -30,6 +30,8 @@ pub(crate) struct Theme {
     pub fills: StatusFills,
     /// The `selection` setting.
     pub selection: Option<u32>,
+    /// The `markedBorder` setting (`None` = automatic).
+    pub marked_border: Option<u32>,
     /// `uiFontSize / 14`.
     pub ui_scale: f32,
     /// The `projectColors` setting.
@@ -115,6 +117,14 @@ pub(crate) fn theme(cx: &App) -> &Theme {
 
 /// Corner radii, in pixels: check boxes, chips and small buttons, rows and tabs, panels and panes.
 pub(crate) const RADIUS_TINY: f32 = 3.0;
+/// The corner radius of a sidebar row's chips.
+pub(crate) const RADIUS_TILE: f32 = 6.0;
+/// The size of a sidebar row's chips: Chrome, dev container, SSH, file and config badge.
+pub(crate) const ROW_CHIP: f32 = 19.0;
+/// The space between a sidebar row's chips.
+pub(crate) const ROW_CHIP_GAP: f32 = 3.0;
+/// The glyph inside a sidebar row's chip.
+pub(crate) const ROW_CHIP_GLYPH: f32 = 12.0;
 pub(crate) const RADIUS_SMALL: f32 = 8.0;
 pub(crate) const RADIUS: f32 = 12.0;
 pub(crate) const RADIUS_LARGE: f32 = 16.0;
@@ -138,6 +148,25 @@ pub(crate) fn container_icon(ink: u32, theme: &Theme) -> Svg {
 /// The SSH host icon, in `ink` (slightly softened). Marks a session that runs on another machine.
 pub(crate) fn ssh_icon(ink: u32, theme: &Theme) -> Svg {
     svg().path(SSH_ICON).flex_none().size(theme.ui(14.)).text_color(rgba((ink << 8) | 0xd9))
+}
+
+/// The Chrome icon (a globe), in `ink` (slightly softened). Marks a session that runs with Claude in Chrome.
+pub(crate) fn globe_icon(ink: u32, theme: &Theme) -> Svg {
+    svg().path(GLOBE_ICON).flex_none().size(theme.ui(14.)).text_color(rgba((ink << 8) | 0xd9))
+}
+
+/// A quiet chip of a sidebar row (Chrome, dev container, SSH): `icon` in the row's `ink` on a square of that ink
+/// faded into the row's `fill`, so it reads on every row color and stays behind the file chip.
+pub(crate) fn quiet_chip(icon: &'static str, ink: u32, fill: u32, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .size(theme.ui(ROW_CHIP))
+        .rounded(px(RADIUS_TILE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(mix(ink, fill, 0.16)))
+        .child(svg().path(icon).flex_none().size(theme.ui(ROW_CHIP_GLYPH)).text_color(rgb(ink)))
 }
 
 /// The pin of a row marked unread, in `dot`.
@@ -176,10 +205,16 @@ const SWEEP_PERIOD: Duration = Duration::from_millis(2200);
 /// Redraws per second while a glow runs: each one redraws the whole window, so this sets its CPU cost.
 const SWEEP_FPS: f32 = 15.;
 
-/// Whether a row of `tone` shows the Working glow: the setting is on and the window is active (an inactive window
-/// requests no animation frames at all).
+/// Whether a row of `tone` shows the Working glow (Working, and at half strength a session waiting on a background
+/// shell): the setting is on and the window is active (an inactive window requests no animation frames at all).
 pub(crate) fn sweeping(tone: Tone, enabled: bool, window_active: bool) -> bool {
-    tone == Tone::Working && enabled && window_active
+    matches!(tone, Tone::Working | Tone::Shell) && enabled && window_active
+}
+
+/// How strong the Working glow of a row of `tone` is: full for Working, half for a session waiting on a background
+/// shell, which reads as working in the background.
+pub(crate) fn sweep_strength(tone: Tone) -> f32 {
+    if tone == Tone::Shell { 0.5 } else { 1.0 }
 }
 
 /// Where the glow is at `progress` (0..1 of a pass): the band's left edge as a fraction of the track (it enters
@@ -231,9 +266,9 @@ pub(crate) fn pill_sweep(id: impl Into<ElementId>, inset: Pixels, color: u32) ->
 
 /// The Working glow: put it first inside a relatively positioned, filled row, tab or header. It runs on a track
 /// inset by `inset` (the element's corner radius) from both ends, because GPUI clips to rectangles, not rounded
-/// corners. All glows share one clock.
-pub(crate) fn working_sweep(id: impl Into<ElementId>, inset: Pixels, theme: &Theme) -> impl IntoElement {
-    let peak = if theme.preset == Preset::MistLight { 0.65 } else { 0.45 };
+/// corners. All glows share one clock. `strength` scales its brightness ([`sweep_strength`]).
+pub(crate) fn working_sweep(id: impl Into<ElementId>, inset: Pixels, theme: &Theme, strength: f32) -> impl IntoElement {
+    let peak = strength * if theme.preset == Preset::MistLight { 0.65 } else { 0.45 };
     let glow = |alpha: f32| hsla(0., 0., 1., alpha);
     div().absolute().top_0().bottom_0().left(inset).right(inset).overflow_hidden().child(
         div().absolute().top_0().bottom_0().w(relative(SWEEP_BAND)).flex().with_animation(
@@ -360,13 +395,17 @@ mod tests {
         [Tone::NeedsInput, Tone::Working, Tone::Done, Tone::Unread, Tone::Idle, Tone::Elsewhere, Tone::Closed];
 
     #[test]
-    fn only_a_working_tone_in_an_active_window_with_the_setting_on_sweeps() {
-        assert!(sweeping(Tone::Working, true, true));
-        assert!(!sweeping(Tone::Working, false, true), "setting off");
-        assert!(!sweeping(Tone::Working, true, false), "window inactive");
+    fn only_working_and_shell_tones_in_an_active_window_with_the_setting_on_sweep() {
+        for tone in [Tone::Working, Tone::Shell] {
+            assert!(sweeping(tone, true, true), "{tone:?}");
+            assert!(!sweeping(tone, false, true), "{tone:?}: setting off");
+            assert!(!sweeping(tone, true, false), "{tone:?}: window inactive");
+        }
         for tone in [Tone::NeedsInput, Tone::Done, Tone::Unread, Tone::Idle, Tone::Closed, Tone::Elsewhere] {
             assert!(!sweeping(tone, true, true), "{tone:?}");
         }
+        assert_eq!(sweep_strength(Tone::Working), 1.0);
+        assert_eq!(sweep_strength(Tone::Shell), 0.5);
     }
 
     #[test]
@@ -416,6 +455,7 @@ mod tests {
             tokens: tokens(preset),
             fills: StatusFills::default(),
             selection: None,
+            marked_border: None,
             ui_scale: 1.0,
             project_colors: ProjectColors::default(),
         }

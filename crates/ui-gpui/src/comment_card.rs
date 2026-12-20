@@ -181,6 +181,24 @@ pub(crate) fn card_place(at: Option<(f32, f32)>, area: (f32, f32), scale: f32) -
     CardPlace { x, width, edge, max_height: room(edge) }
 }
 
+/// The point to place a list row's comments card at (`card_place`'s `at`), in px from the body's top left: just under
+/// the row whose bottom is at `row_bottom`, lined up with the start of the text column (its end when `mirror`); the
+/// column is at most `column_max` px wide at scale 1 and centered in a body `viewport` px wide, with `inset` px of
+/// padding on each side at scale 1.
+pub(crate) fn list_card_at(
+    viewport: f32,
+    column_max: f32,
+    inset: f32,
+    row_bottom: f32,
+    scale: f32,
+    mirror: bool,
+) -> (f32, f32) {
+    let column = viewport.min(column_max * scale);
+    let (start, end) = ((viewport - column) / 2.0 + inset * scale, (viewport + column) / 2.0 - inset * scale);
+    let half = (CARD_WIDTH * scale).min(viewport - 2.0 * GAP) / 2.0;
+    (if mirror { end - half } else { start + half }, row_bottom)
+}
+
 /// `quote` cut to `max_chars` characters with `…` at the end when longer: the ellipsis for a quote drawn one character
 /// at a time (right-to-left letters), which the text system cannot cut for us.
 pub(crate) fn clip_quote(quote: &str, max_chars: usize) -> String {
@@ -680,6 +698,17 @@ fn text_area(field: &TextField, focused: bool, theme: &Theme, cx: &mut Context<P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_list_rows_card_lines_up_with_the_text_column_under_the_row() {
+        // A 1500 px body: the 980 px column starts at 260, the text 16 px in; the card's center is half its width on.
+        let (x, y) = list_card_at(1500.0, 980.0, 16.0, 120.0, 1.0, false);
+        assert_eq!((x, y), (260.0 + 16.0 + CARD_WIDTH / 2.0, 120.0));
+        let (x, _) = list_card_at(1500.0, 980.0, 16.0, 120.0, 1.0, true);
+        assert_eq!(x, 1240.0 - 16.0 - CARD_WIDTH / 2.0, "right to left: lined up with the column's end");
+        let place = card_place(Some((x, 120.0)), (1500.0, 900.0), 1.0);
+        assert!(place.x + place.width <= 1240.0 && place.x >= 260.0, "the card stays over the column");
+    }
+
     use super::*;
 
     #[test]

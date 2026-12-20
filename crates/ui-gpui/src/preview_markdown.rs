@@ -450,7 +450,7 @@ const HEADING_LINE: f32 = 1.25;
 /// The code font size in base px (85% of the body).
 const CODE: f32 = 13.6;
 /// The widest the text column grows, in base px.
-const MAX_WIDTH: f32 = 980.0;
+pub(crate) const MAX_WIDTH: f32 = 980.0;
 /// The list indent and marker gutter, in base px.
 const INDENT: f32 = 32.0;
 

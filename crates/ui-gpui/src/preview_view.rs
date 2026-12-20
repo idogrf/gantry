@@ -517,16 +517,16 @@ const COMMENT_LIST_WIDTH: f32 = 440.0;
 /// About how much of a comments list row is not its text (padding, gap, state pill), in px at UI scale 1.
 const LIST_ROW_CHROME: f32 = 110.0;
 
-/// Where a list row's comments card opens, in px at UI scale 1 from the body's top left: under the first line of the
-/// block scrolled to the top.
-const LIST_CARD_AT: (f32, f32) = (48.0, 30.0);
-
 /// The comments card shown for a clicked highlight, margin marker or list row.
 struct Viewing {
     /// The comments it shows, oldest first.
     ids: Vec<String>,
     /// Where the click was, relative to the markdown body.
     at: (f32, f32),
+    /// Opened from the list: the card goes under this row of the document once it is laid out.
+    row: Option<usize>,
+    /// A frame was asked for to lay that row out (once, so a row out of view never keeps frames coming).
+    asked: std::cell::Cell<bool>,
 }
 
 /// The list row of the markdown document where `block` starts: its text, item, code or table row.
@@ -1491,7 +1491,7 @@ impl PreviewView {
     fn open_viewing(&mut self, ids: Vec<String>, position: Point<Pixels>) {
         let origin = self.md_list.viewport_bounds().origin;
         let at = (f32::from(position.x - origin.x), f32::from(position.y - origin.y));
-        self.viewing = Some(Viewing { ids, at });
+        self.viewing = Some(Viewing { ids, at, row: None, asked: Default::default() });
         self.view_gen += 1;
         self.list_open = false;
     }
@@ -1809,13 +1809,19 @@ impl PreviewView {
     /// A list row was clicked: scroll comment `id`'s `block` to the top and open its comments card under the block's
     /// first line (unless a comment is being written).
     fn go_to_comment(&mut self, block: usize, id: String, cx: &mut Context<Self>) {
+        let row = self.md_doc.as_ref().and_then(|doc| row_of_block(doc, block));
         self.scroll_to_block(block, cx);
-        if self.card.is_none() {
-            let scale = cx.global::<Theme>().ui_scale;
+        if self.card.is_none() && row.is_some() {
             self.chip_at = None;
-            self.viewing = Some(Viewing { ids: vec![id], at: (LIST_CARD_AT.0 * scale, LIST_CARD_AT.1 * scale) });
+            self.viewing = Some(Viewing { ids: vec![id], at: (0.0, 0.0), row, asked: Default::default() });
             self.view_gen += 1;
         }
+    }
+
+    /// Whether the markdown body is drawn right to left (mirrored).
+    fn md_mirror(&self, cx: &App) -> bool {
+        let Content::Markdown(doc) = &self.model.content else { return false };
+        doc_rtl(cx.global::<SettingsStore>().settings().window.right_to_left, doc.rtl, self.flipped)
     }
 
     /// The comment card, or the chip under a released selection (hidden once the list scrolled), over the markdown
@@ -1843,8 +1849,28 @@ impl PreviewView {
             if comments.is_empty() {
                 return None;
             }
+            let at = match viewing.row {
+                None => viewing.at,
+                // The row scrolled to the top is laid out in this frame; until then there is nothing to line up with.
+                Some(row) => match self.md_list.bounds_for_item(row) {
+                    Some(row) => comment_card::list_card_at(
+                        area.0,
+                        preview_markdown::MAX_WIDTH,
+                        16.0,
+                        f32::from(row.bottom() - bounds.origin.y),
+                        theme.ui_scale,
+                        self.md_mirror(cx),
+                    ),
+                    None => {
+                        if !viewing.asked.replace(true) {
+                            window.request_animation_frame();
+                        }
+                        return None;
+                    }
+                },
+            };
             let look = ThreadLook {
-                place: comment_card::card_place(Some(viewing.at), area, theme.ui_scale),
+                place: comment_card::card_place(Some(at), area, theme.ui_scale),
                 can_change: !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add),
                 right_to_left: settings.window.right_to_left,
                 generation: self.view_gen,

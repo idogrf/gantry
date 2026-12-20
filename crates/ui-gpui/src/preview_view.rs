@@ -3303,7 +3303,6 @@ fn muted_line(text: String, theme: &Theme) -> gpui::AnyElement {
     div().text_xs().text_color(rgb(theme.tokens.muted)).child(text).into_any_element()
 }
 
-/// Whether the flip toggle survives a model change: a reload of the same file keeps it, another file (or none) resets.
 /// The path of the active tab's file; `None` with no active tab (or a holding pane, which has no tab row).
 fn active_path(model: &PreviewModel) -> Option<&Path> {
     let id = model.active.as_deref()?;
@@ -3327,6 +3326,7 @@ pub(crate) fn tab_after_send<'a>(card: Option<(&'a str, &Path)>, sent: (&'a str,
     }
 }
 
+/// Whether the flip toggle survives a model change: a reload of the same file keeps it, another file (or none) resets.
 pub(crate) fn keep_flip(old_active: Option<&str>, new_active: Option<&str>) -> bool {
     old_active.is_some() && old_active == new_active
 }

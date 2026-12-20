@@ -35,7 +35,8 @@ const LINE: f32 = 24.0;
 pub(crate) const BYPASS_LINE: &str = "This session holds messages until you approve them";
 
 /// A comment being written on a passage of the active markdown file, or an open one being edited. It lives in the
-/// preview view, so it keeps its text across model updates and a re-send of its file; it closes when the active file's path changes.
+/// preview view, so it keeps its text across model updates and a re-send of its file; it closes when the active
+/// file's path changes.
 pub(crate) struct CommentCard {
     /// The passage it is on.
     pub anchor: Anchor,

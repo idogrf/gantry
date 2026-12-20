@@ -193,6 +193,13 @@ pub enum ClientEvent {
         /// Why, readable.
         reason: String,
     },
+    /// Editing, deleting or reopening a comment was refused or failed; the comments are as `Comments` says.
+    CommentChangeFailed {
+        /// The file, as the GUI named it.
+        path: String,
+        /// Why, readable.
+        reason: String,
+    },
     /// Another GUI took over the daemon.
     TakenOver,
     /// The connection to the daemon was lost.
@@ -555,6 +562,9 @@ where
                 Some(Ok(DaemonMessage::Comments { path, comments })) => ClientEvent::Comments { path, comments },
                 Some(Ok(DaemonMessage::CommentSendFailed { path, session, reason })) => {
                     ClientEvent::CommentSendFailed { path, session, reason }
+                }
+                Some(Ok(DaemonMessage::CommentChangeFailed { path, reason })) => {
+                    ClientEvent::CommentChangeFailed { path, reason }
                 }
                 Some(Ok(DaemonMessage::TakenOver)) => ClientEvent::TakenOver,
                 Some(Ok(other)) => {

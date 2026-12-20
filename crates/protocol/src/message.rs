@@ -858,6 +858,13 @@ pub enum DaemonMessage {
         /// Why, readable.
         reason: String,
     },
+    /// Editing, deleting or reopening a comment was refused or failed; the comments are as `Comments` says.
+    CommentChangeFailed {
+        /// The file, as the GUI named it.
+        path: String,
+        /// Why, readable.
+        reason: String,
+    },
     /// Another GUI connected; this connection is closed next.
     TakenOver,
     /// A request could not be handled.
@@ -1195,6 +1202,7 @@ mod tests {
                 session: "s1".into(),
                 reason: "This session isn't running".into(),
             },
+            DaemonMessage::CommentChangeFailed { path: "/w/plan.md".into(), reason: "no such comment".into() },
         ] {
             let json = serde_json::to_string(&reply).unwrap();
             assert_eq!(serde_json::from_str::<DaemonMessage>(&json).unwrap(), reply);

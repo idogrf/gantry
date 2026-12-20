@@ -41,6 +41,13 @@ pub enum AlertKind {
         /// Why, readable.
         reason: String,
     },
+    /// The daemon refused or failed an edit, delete or reopen of a comment (a pop-up only).
+    CommentChangeFailed {
+        /// The commented file, as the GUI named it to its daemon.
+        path: PathBuf,
+        /// Why, readable.
+        reason: String,
+    },
 }
 
 impl AlertKind {
@@ -195,7 +202,9 @@ pub fn alert_channels(
         AlertKind::Finished => (&alerts.finished, false),
         AlertKind::FileSent { .. } => (&alerts.file_sent, preview_in_view && window_active),
         // Comment pop-ups are shown straight away and have no other channel.
-        AlertKind::CommentsResolved { .. } | AlertKind::CommentSendFailed { .. } => {
+        AlertKind::CommentsResolved { .. }
+        | AlertKind::CommentSendFailed { .. }
+        | AlertKind::CommentChangeFailed { .. } => {
             return Channels { popup: true, ..Channels::default() };
         }
     };
@@ -280,6 +289,9 @@ pub fn describe(kind: &AlertKind, title: &str, last_prompt: Option<&str>) -> (St
         AlertKind::CommentSendFailed { path, reason } => {
             return (COMMENT_SEND_FAILED.to_string(), format!("{}: {reason}", crate::preview::file_name(path)));
         }
+        AlertKind::CommentChangeFailed { path, reason } => {
+            return (COMMENT_CHANGE_FAILED.to_string(), format!("{}: {reason}", crate::preview::file_name(path)));
+        }
     };
     let body = reason.map(str::to_string).unwrap_or_else(|| {
         let snippet = last_prompt.map(prompt_snippet).unwrap_or_default();
@@ -290,6 +302,9 @@ pub fn describe(kind: &AlertKind, title: &str, last_prompt: Option<&str>) -> (St
 
 /// The pop-up heading of a failed comment send.
 pub const COMMENT_SEND_FAILED: &str = "Couldn't send comments";
+
+/// The pop-up heading of a refused or failed edit, delete or reopen of a comment.
+pub const COMMENT_CHANGE_FAILED: &str = "Couldn't change the comment";
 
 /// The pop-up heading for `count` new files.
 pub fn file_sent_heading(count: usize) -> String {
@@ -683,6 +698,7 @@ mod tests {
         for kind in [
             AlertKind::CommentsResolved { path: "/r/plan.md".into(), count: 2 },
             AlertKind::CommentSendFailed { path: "/r/plan.md".into(), reason: "no socket".into() },
+            AlertKind::CommentChangeFailed { path: "/r/plan.md".into(), reason: "gone".into() },
         ] {
             assert_eq!(
                 alert_channels(&alerts, &kind, false, false, false),
@@ -701,6 +717,11 @@ mod tests {
             ),
             ("Couldn't send comments".into(), "plan.md: no socket".into())
         );
+        assert_eq!(
+            describe(&AlertKind::CommentChangeFailed { path: "/r/plan.md".into(), reason: "gone".into() }, "t", None),
+            ("Couldn't change the comment".into(), "plan.md: gone".into())
+        );
+        assert!(!AlertKind::CommentChangeFailed { path: "/r/a.md".into(), reason: "x".into() }.marks_unseen());
     }
 
     #[test]

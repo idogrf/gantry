@@ -18,7 +18,7 @@ pub enum CommentError {
     Io(io::Error),
     /// No comment has that id.
     NoSuchComment,
-    /// The comment is not open, so it cannot be edited or deleted.
+    /// The comment is not in a state that allows the change (an edit needs it open, a delete not sent).
     NotOpen,
 }
 

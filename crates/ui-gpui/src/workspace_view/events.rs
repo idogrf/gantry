@@ -241,6 +241,9 @@ impl WorkspaceView {
                 ClientEvent::CommentSendFailed { path, session, reason } => {
                     self.comment_send_failed(host, path, session, reason, window, cx)
                 }
+                ClientEvent::CommentChangeFailed { path, reason } => {
+                    self.comment_change_failed(host, path, reason, window, cx)
+                }
                 ClientEvent::TakenOver if !host.is_local() => self.host_taken_over(host, cx),
                 ClientEvent::Disconnected if !host.is_local() => self.host_dropped(host, window, cx),
                 ClientEvent::TakenOver | ClientEvent::Disconnected => {

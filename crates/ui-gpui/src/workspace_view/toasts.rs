@@ -207,9 +207,11 @@ impl WorkspaceView {
                     .collect(),
                 )
             }
-            AlertKind::CommentsResolved { .. } | AlertKind::CommentSendFailed { .. } => {
+            AlertKind::CommentsResolved { .. }
+            | AlertKind::CommentSendFailed { .. }
+            | AlertKind::CommentChangeFailed { .. } => {
                 let (heading, body) = describe(&toast.kind, &title, None);
-                let failed = matches!(toast.kind, AlertKind::CommentSendFailed { .. });
+                let failed = !matches!(toast.kind, AlertKind::CommentsResolved { .. });
                 let mut lines = Vec::new();
                 if !place.is_empty() {
                     lines.push(

@@ -1138,8 +1138,8 @@ fn comment_target(state: &State, session: &str) -> Result<u32, String> {
 fn comment_error(err: CommentError) -> String {
     match err {
         CommentError::Io(err) => err.to_string(),
-        CommentError::NoSuchComment => "no such comment".into(),
-        CommentError::NotOpen => "the comment is not open".into(),
+        CommentError::NoSuchComment => "the comment no longer exists".into(),
+        CommentError::NotOpen => "it was sent to Claude, so it can't change until Claude resolves it".into(),
     }
 }
 
@@ -1247,8 +1247,8 @@ fn change_comment(
         let file = comment_path(&path, std::env::home_dir().as_deref());
         let _sending = shared.comment_sends.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(err) = change(&shared.comments, &file) {
-            let message = format!("Couldn't change the comment: {}", comment_error(err));
-            shared.lock().control(&DaemonMessage::Error { message });
+            let reason = comment_error(err);
+            shared.lock().control(&DaemonMessage::CommentChangeFailed { path: path.clone(), reason });
         }
         push_comments(&shared, &path, &file);
     });

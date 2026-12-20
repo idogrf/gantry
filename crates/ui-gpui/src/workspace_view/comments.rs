@@ -133,6 +133,24 @@ impl WorkspaceView {
         }
     }
 
+    /// The daemon refused or failed an edit, delete or reopen on `host`'s `path`: an error pop-up on the preview
+    /// showing it (else the focused pane).
+    pub(super) fn comment_change_failed(
+        &mut self,
+        host: &HostId,
+        path: &str,
+        reason: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let leaf = self.comment_leaf(host, path, cx).or_else(|| self.workspace.active_tab().map(|tab| tab.focused));
+        if let Some(leaf) = leaf {
+            let session = self.workspace.preview_session(leaf).map(|(_, id)| id.to_string()).unwrap_or_default();
+            let kind = AlertKind::CommentChangeFailed { path: PathBuf::from(path), reason: reason.to_string() };
+            self.push_comment_toast(leaf, host, session, kind, window, cx);
+        }
+    }
+
     /// The preview pane showing `host`'s `path`: one in the visible tab first, else any.
     fn comment_leaf(&self, host: &HostId, path: &str, cx: &App) -> Option<NodeId> {
         let shows = |leaf: &NodeId| self.comment_file(*leaf, cx).is_some_and(|(h, p)| &h == host && p == path);

@@ -61,7 +61,8 @@ fn joins(shown: &AlertKind, kind: &AlertKind) -> bool {
 /// one, a failed send the older failure of the same file.
 fn replaces(kind: &AlertKind, shown: &AlertKind) -> bool {
     match (kind, shown) {
-        (AlertKind::CommentSendFailed { path: a, .. }, AlertKind::CommentSendFailed { path: b, .. }) => a == b,
+        (AlertKind::CommentSendFailed { path: a, .. }, AlertKind::CommentSendFailed { path: b, .. })
+        | (AlertKind::CommentChangeFailed { path: a, .. }, AlertKind::CommentChangeFailed { path: b, .. }) => a == b,
         _ => kind.is_status() && shown.is_status(),
     }
 }

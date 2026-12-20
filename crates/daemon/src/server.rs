@@ -1168,7 +1168,8 @@ fn deliver_comments(
     let sent = target.and_then(|pid| {
         let record = claude_socket::socket_for(&shared.sockets_dir, session, Some(pid))
             .ok_or_else(|| "Couldn't reach Claude: no messaging socket".to_string())?;
-        claude_socket::send(&record, &claude_socket::compose(file, comments), COMMENT_SEND_TIMEOUT)
+        let source = std::fs::read_to_string(file).ok();
+        claude_socket::send(&record, &claude_socket::compose(file, source.as_deref(), comments), COMMENT_SEND_TIMEOUT)
             .map_err(|err| format!("Couldn't reach Claude: {err}"))
     });
     let failure = match sent {

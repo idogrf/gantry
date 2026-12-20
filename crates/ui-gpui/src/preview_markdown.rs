@@ -54,6 +54,8 @@ pub(crate) struct RowState {
     pub placed: Rc<Vec<Placed>>,
     /// The ids of the comments whose card is open: their passages stand out.
     pub focused: Rc<Vec<String>>,
+    /// A passage whose place on screen the comments card waits for (opened from the comments list).
+    pub probe: Option<Rc<PassageProbe>>,
     /// Rows keep a column on their outer side for the margin markers (the file has comments).
     pub margin: bool,
 }
@@ -92,6 +94,17 @@ pub(crate) struct CommentMark {
 /// How strongly a comment whose card is open fills its passage with its state's color.
 const FOCUS_FILL: f32 = 0.42;
 
+/// A passage to find on screen: the drawn text of its block reports where the passage starts and the bottom of its
+/// last line, in window coordinates, each time it is laid out.
+pub(crate) struct PassageProbe {
+    /// The block the passage is in.
+    pub block: usize,
+    /// Its bytes in the block's text.
+    pub range: Range<usize>,
+    /// Where it was last drawn: the start's x and the bottom of the line its end is on.
+    pub found: std::cell::Cell<Option<(Pixels, Pixels)>>,
+}
+
 /// The marks of the comments found in block `block`; the ones in `focused` (their card is open) get a strong fill in
 /// their state's color, resolved ones too, and come last so they win over a mark they overlap.
 pub(crate) fn comment_marks(placed: &[Placed], block: usize, focused: &[String], theme: &Theme) -> Vec<CommentMark> {
@@ -121,6 +134,23 @@ pub(crate) fn comment_marks(placed: &[Placed], block: usize, focused: &[String],
             }
         })
         .collect()
+}
+
+/// An empty element that writes where `probe`'s passage is in the text of `layout` into it. Read while painting, once
+/// every element of the frame has its place (the text is not placed before its own prepaint).
+fn probe_canvas(probe: Rc<PassageProbe>, layout: TextLayout) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, _, _| {
+            let start = layout.position_for_index(probe.range.start);
+            let end = layout.position_for_index(probe.range.end.saturating_sub(1).max(probe.range.start));
+            if let (Some(start), Some(end)) = (start, end) {
+                probe.found.set(Some((start.x, end.y + layout.line_height())));
+            }
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// `runs` with every mark of `marks` painted on its range.
@@ -785,6 +815,10 @@ fn text_block(
     };
     let styled = StyledText::new(SharedString::from(block.text.clone())).with_runs(runs);
     let frame = layout_pointer(frame, &hit, styled.layout().clone(), align, |at| at);
+    let frame = match state.probe.clone().filter(|probe| probe.block == block_ix && align == TextAlign::Left) {
+        Some(probe) => frame.child(probe_canvas(probe, styled.layout().clone())),
+        None => frame,
+    };
     let links: Vec<(Range<usize>, LinkTarget)> = block
         .inlines
         .iter()

@@ -41,7 +41,7 @@ use crate::git_scrollbar::{self, Bar, Bars, Extent};
 use crate::hover_card::{self, HoverCard};
 use crate::pane_drag::{DraggedFile, DraggedPane};
 use crate::preview_markdown::{
-    self, Gesture, Interact, RowState, Unit, code_line, display_spans, doc_rtl, drag_selection, pad,
+    self, Gesture, Interact, PassageProbe, RowState, Unit, code_line, display_spans, doc_rtl, drag_selection, pad,
 };
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::{host_card_element, installed_families, installed_family, pane_font};
@@ -527,6 +527,8 @@ struct Viewing {
     row: Option<usize>,
     /// A frame was asked for to lay that row out (once, so a row out of view never keeps frames coming).
     asked: std::cell::Cell<bool>,
+    /// Opened from the list: where the comment's passage is drawn, so the card opens under it.
+    probe: Option<Rc<PassageProbe>>,
 }
 
 /// The list row of the markdown document where `block` starts: its text, item, code or table row.
@@ -1318,6 +1320,7 @@ impl PreviewView {
             char_px: look.char_px,
             placed: self.placed.clone(),
             focused: Rc::new(self.focused_comments()),
+            probe: self.viewing.as_ref().and_then(|viewing| viewing.probe.clone()),
             margin: look.margin,
         };
         preview_markdown::row(&doc, ix, &state, theme, cx)
@@ -1491,7 +1494,7 @@ impl PreviewView {
     fn open_viewing(&mut self, ids: Vec<String>, position: Point<Pixels>) {
         let origin = self.md_list.viewport_bounds().origin;
         let at = (f32::from(position.x - origin.x), f32::from(position.y - origin.y));
-        self.viewing = Some(Viewing { ids, at, row: None, asked: Default::default() });
+        self.viewing = Some(Viewing { ids, at, row: None, asked: Default::default(), probe: None });
         self.view_gen += 1;
         self.list_open = false;
     }
@@ -1813,7 +1816,13 @@ impl PreviewView {
         self.scroll_to_block(block, cx);
         if self.card.is_none() && row.is_some() {
             self.chip_at = None;
-            self.viewing = Some(Viewing { ids: vec![id], at: (0.0, 0.0), row, asked: Default::default() });
+            let probe = self.placed.iter().find(|placed| placed.id == id).and_then(|placed| match &placed.found {
+                Found::At { block, range } => {
+                    Some(Rc::new(PassageProbe { block: *block, range: range.clone(), found: Default::default() }))
+                }
+                Found::Lost => None,
+            });
+            self.viewing = Some(Viewing { ids: vec![id], at: (0.0, 0.0), row, asked: Default::default(), probe });
             self.view_gen += 1;
         }
     }
@@ -1852,22 +1861,31 @@ impl PreviewView {
             let at = match viewing.row {
                 None => viewing.at,
                 // The row scrolled to the top is laid out in this frame; until then there is nothing to line up with.
-                Some(row) => match self.md_list.bounds_for_item(row) {
-                    Some(row) => comment_card::list_card_at(
-                        area.0,
-                        preview_markdown::MAX_WIDTH,
-                        16.0,
-                        f32::from(row.bottom() - bounds.origin.y),
-                        theme.ui_scale,
-                        self.md_mirror(cx),
-                    ),
-                    None => {
-                        if !viewing.asked.replace(true) {
+                Some(row) => {
+                    match (self.md_list.bounds_for_item(row), viewing.probe.as_ref().and_then(|p| p.found.get())) {
+                        // Under the passage, from where it starts, once its text was drawn.
+                        (Some(_), Some((x, bottom))) => comment_card::under_passage(
+                            f32::from(x - bounds.origin.x),
+                            f32::from(bottom - bounds.origin.y),
+                            area.0,
+                            theme.ui_scale,
+                        ),
+                        (None, _) | (_, None) if !viewing.asked.replace(true) => {
                             window.request_animation_frame();
+                            return None;
                         }
-                        return None;
+                        // A passage drawn a character at a time (right to left) is not measured: under its row.
+                        (Some(row), None) => comment_card::list_card_at(
+                            area.0,
+                            preview_markdown::MAX_WIDTH,
+                            16.0,
+                            f32::from(row.bottom() - bounds.origin.y),
+                            theme.ui_scale,
+                            self.md_mirror(cx),
+                        ),
+                        (None, _) => return None,
                     }
-                },
+                }
             };
             let look = ThreadLook {
                 place: comment_card::card_place(Some(at), area, theme.ui_scale),

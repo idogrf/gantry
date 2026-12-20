@@ -199,6 +199,14 @@ pub(crate) fn list_card_at(
     (if mirror { end - half } else { start + half }, row_bottom)
 }
 
+/// The point to place a comments card at (`card_place`'s `at`) so it opens under a passage: its left edge at the
+/// passage's start `x`, its top under `bottom` (the bottom of the passage's last line), both in px from the body's top
+/// left, in a body `area_width` px wide.
+pub(crate) fn under_passage(x: f32, bottom: f32, area_width: f32, scale: f32) -> (f32, f32) {
+    let width = (CARD_WIDTH * scale).min(area_width - 2.0 * GAP).max(0.0);
+    (x + width / 2.0, bottom)
+}
+
 /// `quote` cut to `max_chars` characters with `…` at the end when longer: the ellipsis for a quote drawn one character
 /// at a time (right-to-left letters), which the text system cannot cut for us.
 pub(crate) fn clip_quote(quote: &str, max_chars: usize) -> String {
@@ -698,6 +706,16 @@ fn text_area(field: &TextField, focused: bool, theme: &Theme, cx: &mut Context<P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_card_under_a_passage_starts_where_the_passage_does() {
+        let (x, y) = under_passage(600.0, 140.0, 1500.0, 1.0);
+        let place = card_place(Some((x, y)), (1500.0, 900.0), 1.0);
+        assert_eq!(place.x, 600.0, "its left edge at the passage's start");
+        assert_eq!(place.edge, Edge::Top(140.0 + GAP), "just under the passage's last line");
+        let near_edge = card_place(Some(under_passage(1400.0, 140.0, 1500.0, 1.0)), (1500.0, 900.0), 1.0);
+        assert!(near_edge.x + near_edge.width <= 1500.0 - GAP, "kept inside the body");
+    }
+
     #[test]
     fn a_list_rows_card_lines_up_with_the_text_column_under_the_row() {
         // A 1500 px body: the 980 px column starts at 260, the text 16 px in; the card's center is half its width on.

@@ -3,6 +3,7 @@
 pub mod attention;
 pub mod bidi;
 pub mod color_math;
+pub mod comment_anchor;
 pub mod dialogs;
 pub mod dir_complete;
 pub mod folder_browser;

@@ -1392,6 +1392,7 @@ mod tests {
             container_id: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
         };
         state.records = Some(Arc::new(vec![record]));
         state.publish_sessions(true);

@@ -22,7 +22,8 @@ async fn real_claude_sends_a_file() {
     std::fs::create_dir_all(&paths.runtime_dir).unwrap();
     let gantryd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/gantryd");
     let plugin_dir = dir.path().join("claude-plugin");
-    write_plugin(&plugin_dir, &gantryd.canonicalize().expect("build gantryd first")).unwrap();
+    write_plugin(&plugin_dir, &gantryd.canonicalize().expect("build gantryd first"), plugin_dir.parent().unwrap())
+        .unwrap();
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join(".claude"));

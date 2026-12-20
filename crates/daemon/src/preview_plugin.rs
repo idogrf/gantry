@@ -17,9 +17,10 @@ pub const INSTRUCTION: &str = "This session runs inside Gantry, a terminal app w
 /// The oldest Claude Code that takes the plugin flags.
 pub const MIN_CLAUDE: (u32, u32, u32) = (2, 1, 332);
 
-/// Write the plugin into `dir`: its manifest and the MCP server entry that runs `<exe> preview-mcp`. A file whose
-/// content already matches is left alone.
-pub fn write_plugin(dir: &Path, exe: &Path) -> io::Result<()> {
+/// Write the plugin into `dir`: its manifest, the MCP server entry that runs `<exe> preview-mcp` and the `SessionStart`
+/// hook that records the session's messaging socket under `<data>/claude-sockets` (`data` is the profile's data dir).
+/// A file whose content already matches is left alone.
+pub fn write_plugin(dir: &Path, exe: &Path, data: &Path) -> io::Result<()> {
     let manifest = json!({
         "name": "gantry",
         "version": protocol::build::VERSION,
@@ -27,7 +28,11 @@ pub fn write_plugin(dir: &Path, exe: &Path) -> io::Result<()> {
     });
     let mcp = json!({"mcpServers": {"preview": {"command": exe.to_string_lossy(), "args": ["preview-mcp"]}}});
     write_if_changed(&dir.join(".claude-plugin").join("plugin.json"), &manifest.to_string())?;
-    write_if_changed(&dir.join(".mcp.json"), &mcp.to_string())
+    write_if_changed(&dir.join(".mcp.json"), &mcp.to_string())?;
+    let command =
+        format!("{} claude-hook session-start --data {}", exe.display(), data.join("claude-sockets").display());
+    let hooks = json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": command}]}]}});
+    write_if_changed(&dir.join("hooks").join("hooks.json"), &hooks.to_string())
 }
 
 fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
@@ -122,7 +127,7 @@ mod tests {
     #[test]
     fn write_plugin_writes_both_files() {
         let dir = tempfile::tempdir().unwrap();
-        write_plugin(dir.path(), Path::new("/opt/gantryd")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d")).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(".claude-plugin/plugin.json")).unwrap())
                 .unwrap();
@@ -140,16 +145,31 @@ mod tests {
     }
 
     #[test]
+    fn write_plugin_writes_hooks_json() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d/default")).unwrap();
+        let hooks: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("hooks/hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            hooks,
+            json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": "/opt/gantryd claude-hook session-start --data /d/default/claude-sockets",
+            }]}]}})
+        );
+    }
+
+    #[test]
     fn write_plugin_leaves_equal_files_alone() {
         let dir = tempfile::tempdir().unwrap();
-        write_plugin(dir.path(), Path::new("/opt/gantryd")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d")).unwrap();
         let files = [dir.path().join(".claude-plugin/plugin.json"), dir.path().join(".mcp.json")];
         let before: Vec<_> = files.iter().map(|f| std::fs::metadata(f).unwrap().modified().unwrap()).collect();
         std::thread::sleep(Duration::from_millis(30));
-        write_plugin(dir.path(), Path::new("/opt/gantryd")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d")).unwrap();
         let after: Vec<_> = files.iter().map(|f| std::fs::metadata(f).unwrap().modified().unwrap()).collect();
         assert_eq!(before, after);
-        write_plugin(dir.path(), Path::new("/opt/other")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/other"), Path::new("/d")).unwrap();
         assert!(std::fs::read_to_string(&files[1]).unwrap().contains("/opt/other"));
     }
 

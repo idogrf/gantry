@@ -223,6 +223,9 @@ pub struct SessionInfo {
     /// Your newest prompt in this session, on one line; `None` when unknown (or from an older daemon).
     #[serde(default)]
     pub last_prompt: Option<String>,
+    /// The session's permission mode (`default`, `bypassPermissions`, …) from its transcript; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     /// Files Claude sent to the preview in this session, oldest first.
     #[serde(default)]
     pub sent_files: Vec<SentFile>,
@@ -827,6 +830,7 @@ mod tests {
             container: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
             sent_files: Vec::new(),
             shell: false,
             host: HostId::named("devbox"),
@@ -850,6 +854,7 @@ mod tests {
             container: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
             sent_files: Vec::new(),
             shell: false,
             host: HostId::local(),
@@ -942,6 +947,7 @@ mod tests {
             container: None,
             claude_dir: Some("/home/me/.claude-work".into()),
             last_prompt: Some("Fix the build".into()),
+            permission_mode: None,
             sent_files: Vec::new(),
             shell: false,
             host: HostId::local(),
@@ -979,6 +985,7 @@ mod tests {
             container: None,
             claude_dir: None,
             last_prompt: Some("x".into()),
+            permission_mode: None,
             sent_files: Vec::new(),
             shell: false,
             host: HostId::local(),

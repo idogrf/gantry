@@ -35,6 +35,8 @@ pub struct TranscriptSummary {
     /// Your newest prompt, on one line: the newest prompt in the tail, else the newest `last-prompt` record there
     /// (Claude writes those on its own schedule, so one can be several prompts old).
     pub last_prompt: Option<String>,
+    /// The newest `permission-mode` record in the tail (`default`, `bypassPermissions`, …).
+    pub permission_mode: Option<String>,
 }
 
 impl TranscriptSummary {
@@ -94,6 +96,7 @@ pub fn summarize_with(path: &Path, scan: &mut FolderScan) -> io::Result<Option<T
         ai_title: tail.ai_title,
         first_prompt,
         last_prompt: tail.last_prompt,
+        permission_mode: tail.permission_mode,
     }))
 }
 
@@ -185,6 +188,7 @@ struct Tail {
     name: Option<String>,
     ai_title: Option<String>,
     last_prompt: Option<String>,
+    permission_mode: Option<String>,
     /// Every `cwd` in the window, in file order (only collected when asked for).
     cwds: Vec<PathBuf>,
 }
@@ -197,7 +201,8 @@ fn read_tail(file: &mut File, want_cwds: bool) -> io::Result<Tail> {
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL_LIMIT)))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let (mut name, mut ai_title, mut last_prompt, mut typed, mut cwds) = (None, None, None, None, Vec::new());
+    let (mut name, mut ai_title, mut last_prompt, mut typed, mut permission_mode, mut cwds) =
+        (None, None, None, None, None, Vec::new());
     for line in bytes.split(|&byte| byte == b'\n') {
         if want_cwds {
             cwds.extend(cwds_in(line));
@@ -205,6 +210,7 @@ fn read_tail(file: &mut File, want_cwds: bool) -> io::Result<Tail> {
         if !mentions(line, b"-title\"")
             && !mentions(line, b"\"agent-name\"")
             && !mentions(line, b"\"last-prompt\"")
+            && !mentions(line, b"\"permission-mode\"")
             && !mentions(line, b"\"type\":\"user\"")
         {
             continue;
@@ -219,13 +225,14 @@ fn read_tail(file: &mut File, want_cwds: bool) -> io::Result<Tail> {
                 let prompt = record.get("lastPrompt").and_then(Value::as_str).map(clean_prompt);
                 last_prompt = prompt.filter(|prompt| !prompt.is_empty()).or(last_prompt);
             }
+            Some("permission-mode") => permission_mode = text("permissionMode").or(permission_mode),
             Some("user") => {
                 typed = prompt_text(&record).map(clean_prompt).filter(|prompt| !prompt.is_empty()).or(typed)
             }
             _ => {}
         }
     }
-    Ok(Tail { name, ai_title, last_prompt: typed.or(last_prompt), cwds })
+    Ok(Tail { name, ai_title, last_prompt: typed.or(last_prompt), permission_mode, cwds })
 }
 
 fn mentions(line: &[u8], needle: &[u8]) -> bool {
@@ -422,6 +429,7 @@ mod tests {
             ai_title: Some("ai".into()),
             first_prompt: Some("prompt".into()),
             last_prompt: None,
+            permission_mode: None,
         };
         assert_eq!(summary.title(), "mine");
         summary.name = None;
@@ -533,6 +541,38 @@ mod tests {
             ],
         );
         assert_eq!(summarize(&path).unwrap().unwrap().last_prompt.as_deref(), Some("second"));
+    }
+
+    fn permission_mode(mode: &str) -> String {
+        serde_json::json!({"type": "permission-mode", "permissionMode": mode, "sessionId": "0f3c-session"}).to_string()
+    }
+
+    #[test]
+    fn permission_mode_newest_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            &[
+                record("ai-title", "aiTitle", "Title"),
+                serde_json::json!({"type": "attachment", "cwd": "/repo"}).to_string(),
+                permission_mode("default"),
+                permission_mode("bypassPermissions"),
+            ],
+        );
+        assert_eq!(summarize(&path).unwrap().unwrap().permission_mode.as_deref(), Some("bypassPermissions"));
+    }
+
+    #[test]
+    fn permission_mode_absent_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            &[
+                record("ai-title", "aiTitle", "Title"),
+                serde_json::json!({"type": "attachment", "cwd": "/repo"}).to_string(),
+            ],
+        );
+        assert_eq!(summarize(&path).unwrap().unwrap().permission_mode, None);
     }
 
     #[test]

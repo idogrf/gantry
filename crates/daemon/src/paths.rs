@@ -52,6 +52,9 @@ pub struct Paths {
     pub paste_dir: PathBuf,
     /// The Claude Code plugin folder preview panes load (daemon-owned, beside the layout).
     pub plugin_dir: PathBuf,
+    /// Where the plugin's `SessionStart` hook records each Claude session's messaging socket (daemon-owned, beside the
+    /// layout).
+    pub sockets_dir: PathBuf,
     /// User settings, shared by every profile.
     pub settings_file: PathBuf,
     socket: SocketLocation,
@@ -114,6 +117,7 @@ impl Paths {
         let search_dir = layout_file.with_file_name("search");
         let paste_dir = runtime_dir.join("paste");
         let plugin_dir = layout_file.with_file_name("claude-plugin");
+        let sockets_dir = layout_file.with_file_name("claude-sockets");
         Paths {
             profile: profile.into(),
             lock_file: runtime_dir.join("daemon.lock"),
@@ -124,6 +128,7 @@ impl Paths {
             search_dir,
             paste_dir,
             plugin_dir,
+            sockets_dir,
             settings_file,
             socket,
         }

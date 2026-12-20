@@ -2,6 +2,7 @@
 
 pub mod askpass;
 pub mod bridge;
+pub mod claude_socket;
 pub mod client;
 pub mod containers;
 pub mod git;

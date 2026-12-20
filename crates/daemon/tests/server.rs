@@ -928,6 +928,43 @@ async fn send_marks_sent() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn a_delete_waits_for_the_send_in_flight() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cc.sock");
+    // A Claude that accepts, says so, and reads only a second later: a message larger than the socket's buffer keeps
+    // the send in flight until then.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = accepted_tx.send(());
+        std::thread::sleep(Duration::from_secs(1));
+        let mut text = String::new();
+        let _ = stream.read_to_string(&mut text);
+    });
+    let (_h, mut c) = running_session(tmp.path(), true, Some(&socket)).await;
+    let path = "/w/plan.md".to_string();
+    let long = "x".repeat(512 * 1024);
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment(&long), send_to: None }).await;
+    c.comments_until(&path, |comments| comments.len() == 1).await;
+    c.send(&ClientMessage::SendComments { path: path.clone(), session: "s1".into() }).await;
+    timeout(Duration::from_secs(5), accepted).await.unwrap().unwrap();
+    c.send(&ClientMessage::DeleteComment { path: path.clone(), id: "c1".into() }).await;
+    // The delete runs after the send marked the comment sent, so it is refused and Claude's copy stays valid.
+    let comments = timeout(
+        Duration::from_secs(5),
+        c.comments_until(&path, |comments| {
+            comments.len() == 1 && comments[0].state == protocol::comments::CommentState::Sent
+        }),
+    )
+    .await
+    .expect("the delete ran during the send");
+    assert_eq!(comments[0].id, "c1");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn add_with_send_to_sends_in_one_step() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("cc.sock");

@@ -1236,7 +1236,7 @@ fn send_comments(shared: &Arc<Shared>, path: String, session: String) {
 }
 
 /// Answer `EditComment`, `ReopenComment` and `DeleteComment` off the async threads: run `change`, then send the
-/// file's comments.
+/// file's comments. It waits for a send in flight, so Claude never holds old text or an id that is gone.
 fn change_comment(
     shared: &Arc<Shared>,
     path: String,
@@ -1245,6 +1245,7 @@ fn change_comment(
     let shared = shared.clone();
     tokio::task::spawn_blocking(move || {
         let file = comment_path(&path, std::env::home_dir().as_deref());
+        let _sending = shared.comment_sends.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(err) = change(&shared.comments, &file) {
             let message = format!("Couldn't change the comment: {}", comment_error(err));
             shared.lock().control(&DaemonMessage::Error { message });

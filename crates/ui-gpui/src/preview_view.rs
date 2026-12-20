@@ -31,7 +31,7 @@ use protocol::host::HostId;
 use protocol::message::SentFile;
 
 use crate::assets::{CLOSE_ICON, DIRECTION_ICON, EYE_ICON, FILE_ICON, LIST_ICON, OPEN_EXTERNAL_ICON};
-use crate::comment_card::{self, CardLook, CommentCard, card_buttons};
+use crate::comment_card::{self, CardKey, CardLook, CommentCard, KeyRoute, card_buttons, route_key};
 use crate::field;
 use crate::git_diff_view::size_text;
 use crate::git_scrollbar::{self, Bar, Bars, Extent};
@@ -1312,29 +1312,29 @@ impl PreviewView {
         }
     }
 
-    /// A key while the card is open: Esc closes it, Ctrl+Enter (Cmd on macOS) sends, Enter starts a new line, a paste
-    /// keeps its line breaks, anything else edits the field. False when the card did not take the key.
-    fn card_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
-        let Some(card) = self.card.as_mut() else { return false };
-        let m = keystroke.modifiers;
-        let plain = !(m.control || m.alt || m.platform);
-        match keystroke.key.as_str() {
-            "escape" if !m.modified() => self.card = None,
-            "enter" if m == Modifiers::secondary_key() => self.submit_card(true, cx),
-            "enter" if plain => card.field.insert_lines("\n"),
-            "v" if m == Modifiers::secondary_key() => {
+    /// A key while the card is open (`route_key`): Esc closes it, Ctrl+Enter (Cmd on macOS) sends, Enter starts a new
+    /// line, a paste keeps its line breaks, anything else edits the field. `None` without a card (the pane handles the
+    /// key); `Some(false)` for a key the card does not use, which still never reaches the pane's own keys.
+    fn card_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> Option<bool> {
+        let KeyRoute::Card(kind) = route_key(self.card.is_some(), keystroke) else { return None };
+        let card = self.card.as_mut()?;
+        match kind {
+            CardKey::Close => self.card = None,
+            CardKey::Send => self.submit_card(true, cx),
+            CardKey::NewLine => card.field.insert_lines("\n"),
+            CardKey::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     card.field.insert_lines(&text);
                 }
             }
-            _ => {
+            CardKey::Field => {
                 if !field::edit(&mut card.field, keystroke, cx) {
-                    return false;
+                    return Some(false);
                 }
             }
         }
         cx.notify();
-        true
+        Some(true)
     }
 
     /// The left button went up at `position`: a markdown selection with something in it shows the chip there.
@@ -1361,7 +1361,7 @@ impl PreviewView {
         let animate = settings.animate_ui && window.is_window_active();
         if let Some(card) = &self.card {
             let look = CardLook {
-                origin: comment_card::card_place(card.at, area, theme.ui_scale),
+                place: comment_card::card_place(card.at, area, theme.ui_scale),
                 buttons: card_buttons(card.field.text(), self.model.send_block.as_ref()),
                 bypass: self.model.bypass,
                 focused: self.focus_handle.is_focused(window),
@@ -2905,8 +2905,10 @@ impl Render for PreviewView {
             .flex_col()
             .on_action(cx.listener(|this, _: &AddComment, window, cx| this.open_card(window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.card_key(&event.keystroke, cx) {
-                    cx.stop_propagation();
+                if let Some(handled) = this.card_key(&event.keystroke, cx) {
+                    if handled {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 let key = &event.keystroke;

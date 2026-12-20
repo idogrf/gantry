@@ -6,8 +6,8 @@ use app_core::comments::SendBlock;
 use app_core::shortcuts::{self, Platform};
 use app_core::text_field::TextField;
 use gpui::{
-    Bounds, Context, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, SharedString, StyledText, canvas, div,
-    fill, prelude::*, px, rgb, rgba, size, svg,
+    Bounds, Context, FontWeight, HighlightStyle, Keystroke, Modifiers, MouseButton, MouseDownEvent, SharedString,
+    StyledText, canvas, div, fill, prelude::*, px, rgb, rgba, size, svg,
 };
 
 use crate::assets::COMMENT_ICON;
@@ -17,8 +17,9 @@ use crate::theme::{FadeKind, RADIUS, RADIUS_SMALL, Theme, UI_FONT, fade_in};
 
 /// The card's width in px at UI scale 1 (the mockup's).
 const CARD_WIDTH: f32 = 380.0;
-/// The card's height in px at UI scale 1 with a short comment, used to keep it inside the body (the field grows).
-const CARD_HEIGHT: f32 = 190.0;
+/// The card's tallest height in px at UI scale 1: the field at its tallest plus the quote, the bypass line and the
+/// buttons. It is placed with this, so a growing comment never runs past the body's edge.
+const CARD_MAX_HEIGHT: f32 = 440.0;
 /// The chip's size in px at UI scale 1, used to keep it inside the body.
 const CHIP_SIZE: (f32, f32) = (200.0, 28.0);
 /// The field's least height in px at UI scale 1.
@@ -94,10 +95,104 @@ pub(crate) fn chip_place(at: (f32, f32), area: (f32, f32), scale: f32) -> (f32, 
     place(Some(at), (CHIP_SIZE.0 * scale, CHIP_SIZE.1 * scale), area)
 }
 
-/// The card's place in a body of `area` px, at UI scale `scale`.
-pub(crate) fn card_place(at: Option<(f32, f32)>, area: (f32, f32), scale: f32) -> (f32, f32) {
-    let width = (CARD_WIDTH * scale).min(area.0 - 2.0 * GAP);
-    place(at, (width, CARD_HEIGHT * scale), area)
+/// Which edge of the card is pinned, in px from the body's top or bottom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Edge {
+    /// The card hangs from this distance below the body's top (under the selection).
+    Top(f32),
+    /// The card stands on this distance above the body's bottom (above the selection).
+    Bottom(f32),
+}
+
+/// Where the card goes in the body, in px: its left edge, its width, the pinned edge and the most height it may take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CardPlace {
+    /// Left edge.
+    pub x: f32,
+    /// Width (the card's own, or less in a narrow body).
+    pub width: f32,
+    /// The pinned edge.
+    pub edge: Edge,
+    /// The room it has from that edge to the far edge of the body.
+    pub max_height: f32,
+}
+
+/// The card's place for the point `at` in a body of `area` px, at UI scale `scale`: under the point when the card at its
+/// tallest fits there, else above it when it fits there, else on the side with more room. Without a point it hangs
+/// near the top, centered.
+pub(crate) fn card_place(at: Option<(f32, f32)>, area: (f32, f32), scale: f32) -> CardPlace {
+    let width = (CARD_WIDTH * scale).min(area.0 - 2.0 * GAP).max(0.0);
+    let height = CARD_MAX_HEIGHT * scale;
+    let x_max = (area.0 - width - GAP).max(GAP);
+    let room = |edge: Edge| match edge {
+        Edge::Top(top) => (area.1 - top - GAP).max(0.0),
+        Edge::Bottom(bottom) => (area.1 - bottom - GAP).max(0.0),
+    };
+    let (x, edge) = match at {
+        None => (((area.0 - width) / 2.0).clamp(GAP, x_max), Edge::Top(4.0 * GAP)),
+        Some((x, y)) => {
+            let below = Edge::Top((y + GAP).clamp(GAP, (area.1 - GAP).max(GAP)));
+            let above = Edge::Bottom((area.1 - (y - LINE - GAP)).clamp(GAP, (area.1 - GAP).max(GAP)));
+            let edge = if room(below) >= height || room(below) >= room(above) { below } else { above };
+            ((x - width / 2.0).clamp(GAP, x_max), edge)
+        }
+    };
+    CardPlace { x, width, edge, max_height: room(edge) }
+}
+
+/// `quote` cut to `max_chars` characters with `…` at the end when longer: the ellipsis for a quote drawn one character
+/// at a time (right-to-left letters), which the text system cannot cut for us.
+pub(crate) fn clip_quote(quote: &str, max_chars: usize) -> String {
+    if quote.chars().count() <= max_chars {
+        return quote.to_string();
+    }
+    let mut clipped: String = quote.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// About how wide one character of the quote is, in px at UI scale 1 (it is drawn in the small text size).
+const QUOTE_CHAR: f32 = 7.0;
+
+/// What a key does while the comment card is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardKey {
+    /// Esc: close the card.
+    Close,
+    /// Ctrl+Enter (Cmd on macOS): Send comment.
+    Send,
+    /// Enter or Shift+Enter: a new line.
+    NewLine,
+    /// Ctrl+V (Cmd on macOS): paste, keeping line breaks.
+    Paste,
+    /// Anything else: an editing key for the field, or nothing.
+    Field,
+}
+
+/// Where a key pressed in a focused preview goes: to the card while it is open (the pane's own keys, such as Ctrl+W,
+/// Ctrl+D, Delete and Ctrl+Z, never see it then), else to the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyRoute {
+    /// The card takes it.
+    Card(CardKey),
+    /// The pane's own handling.
+    Pane,
+}
+
+/// The route of `keystroke` with the card open or not.
+pub(crate) fn route_key(card_open: bool, keystroke: &Keystroke) -> KeyRoute {
+    if !card_open {
+        return KeyRoute::Pane;
+    }
+    let m = keystroke.modifiers;
+    let plain = !(m.control || m.alt || m.platform);
+    KeyRoute::Card(match keystroke.key.as_str() {
+        "escape" if !m.modified() => CardKey::Close,
+        "enter" if m == Modifiers::secondary_key() => CardKey::Send,
+        "enter" if plain => CardKey::NewLine,
+        "v" if m == Modifiers::secondary_key() => CardKey::Paste,
+        _ => CardKey::Field,
+    })
 }
 
 /// The label of a keystroke on this platform (`Ctrl+M`, `⌘M`).
@@ -152,8 +247,8 @@ pub(crate) fn chip(
 
 /// What the card shows besides its own state.
 pub(crate) struct CardLook {
-    /// Where it goes (px in the body).
-    pub origin: (f32, f32),
+    /// Where it goes in the body.
+    pub place: CardPlace,
     /// The buttons' states.
     pub buttons: CardButtons,
     /// Show the amber bypass line.
@@ -175,7 +270,15 @@ pub(crate) fn card(
     theme: &Theme,
     cx: &mut Context<PreviewView>,
 ) -> gpui::AnyElement {
-    let quote = format!("“{}”", one_line(&card.anchor.quote));
+    let quote = one_line(&card.anchor.quote);
+    // A right-to-left quote is drawn one character at a time, so its ellipsis is put in by hand.
+    let quote = if quote.chars().any(app_core::bidi::is_rtl_letter) {
+        let fits = (look.place.width / (QUOTE_CHAR * theme.ui_scale)).max(4.0) as usize;
+        clip_quote(&quote, fits.saturating_sub(4))
+    } else {
+        quote
+    };
+    let quote = format!("“{quote}”");
     let send_key = key_label(Some(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" }));
     let hint = format!("{} sends · Esc cancels", send_key.unwrap_or_default());
     let CardButtons { add, send, reason } = look.buttons;
@@ -183,9 +286,14 @@ pub(crate) fn card(
     let element = div()
         .id(("comment-card", look.generation))
         .absolute()
-        .left(px(look.origin.0))
-        .top(px(look.origin.1))
-        .w(theme.ui(CARD_WIDTH))
+        .left(px(look.place.x))
+        .map(|el| match look.place.edge {
+            Edge::Top(top) => el.top(px(top)),
+            Edge::Bottom(bottom) => el.bottom(px(bottom)),
+        })
+        .w(px(look.place.width))
+        .max_h(px(look.place.max_height))
+        .overflow_hidden()
         .occlude()
         .p(theme.ui(12.))
         .flex()
@@ -353,6 +461,44 @@ mod tests {
         ] {
             assert_eq!(card_buttons(text, block), CardButtons { add, send, reason: why }, "{text:?} {block:?}");
         }
+    }
+
+    #[test]
+    fn keys_go_to_the_card_while_it_is_open() {
+        let key = |text: &str| Keystroke::parse(text).unwrap();
+        let secondary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        for text in ["ctrl-w", "ctrl-d", "ctrl-z", "delete", "a", "ctrl-c"] {
+            assert_eq!(route_key(true, &key(text)), KeyRoute::Card(CardKey::Field), "{text} never reaches the pane");
+            assert_eq!(route_key(false, &key(text)), KeyRoute::Pane, "{text} without a card");
+        }
+        assert_eq!(route_key(true, &key("escape")), KeyRoute::Card(CardKey::Close));
+        assert_eq!(route_key(true, &key(&format!("{secondary}-enter"))), KeyRoute::Card(CardKey::Send));
+        assert_eq!(route_key(true, &key("enter")), KeyRoute::Card(CardKey::NewLine));
+        assert_eq!(route_key(true, &key("shift-enter")), KeyRoute::Card(CardKey::NewLine));
+        assert_eq!(route_key(true, &key(&format!("{secondary}-v"))), KeyRoute::Card(CardKey::Paste));
+    }
+
+    #[test]
+    fn the_card_is_as_wide_as_placed_and_fits_its_tallest_height() {
+        let narrow = card_place(Some((100.0, 50.0)), (300.0, 900.0), 1.0);
+        assert_eq!((narrow.x, narrow.width), (GAP, 300.0 - 2.0 * GAP), "a narrow body: the card shrinks to fit");
+        let below = card_place(Some((300.0, 100.0)), (800.0, 900.0), 1.0);
+        assert_eq!(below.edge, Edge::Top(110.0));
+        assert!(below.max_height >= CARD_MAX_HEIGHT, "room for the tallest card under the selection");
+        let above = card_place(Some((300.0, 700.0)), (800.0, 900.0), 1.0);
+        assert_eq!(above.edge, Edge::Bottom(900.0 - (700.0 - LINE - GAP)), "no room under it: above the selection");
+        assert!(above.max_height >= CARD_MAX_HEIGHT);
+        let tight = card_place(Some((300.0, 150.0)), (800.0, 400.0), 1.0);
+        assert_eq!(tight.edge, Edge::Top(160.0), "neither fits: the side with more room");
+        assert_eq!(tight.max_height, 400.0 - 160.0 - GAP, "and never past the edge");
+        assert_eq!(card_place(None, (800.0, 900.0), 1.0).edge, Edge::Top(4.0 * GAP));
+    }
+
+    #[test]
+    fn a_long_quote_gets_an_ellipsis() {
+        assert_eq!(clip_quote("שלום עולם", 20), "שלום עולם");
+        assert_eq!(clip_quote("שלום עולם", 5), "שלום…");
+        assert_eq!(clip_quote("abc", 0), "…");
     }
 
     #[test]

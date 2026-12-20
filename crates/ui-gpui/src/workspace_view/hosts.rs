@@ -60,6 +60,7 @@ impl WorkspaceView {
         // A later connection is a new daemon: it is told what to watch again.
         self.watch_sent.remove(host);
         self.watch_fresh.remove(host);
+        self.reset_comment_watch(host, false);
         if let Some((_, handle)) = self.attempts.remove(host) {
             handle.cancel();
         }

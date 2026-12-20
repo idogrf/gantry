@@ -124,6 +124,7 @@ impl WorkspaceView {
                     // A fresh connection (a new daemon): what to watch is sent again.
                     self.watch_sent.remove(host);
                     self.watch_fresh.insert(host.clone());
+                    self.reset_comment_watch(host, true);
                     self.update_previews(cx);
                     self.previews_in_view(window, cx);
                     self.remember_folders(host, cx);
@@ -236,8 +237,10 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
-                // Comments reach the preview in a later step of the comments feature.
-                ClientEvent::Comments { .. } | ClientEvent::CommentSendFailed { .. } => {}
+                ClientEvent::Comments { path, comments } => self.comments_arrived(host, path, comments, window, cx),
+                ClientEvent::CommentSendFailed { path, session, reason } => {
+                    self.comment_send_failed(host, path, session, reason, window, cx)
+                }
                 ClientEvent::TakenOver if !host.is_local() => self.host_taken_over(host, cx),
                 ClientEvent::Disconnected if !host.is_local() => self.host_dropped(host, window, cx),
                 ClientEvent::TakenOver | ClientEvent::Disconnected => {

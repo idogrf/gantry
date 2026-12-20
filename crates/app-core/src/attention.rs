@@ -1,6 +1,7 @@
 //! Attention: which status changes of Gantry's own sessions deserve the user's notice (spec §5.7).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use protocol::host::{HostId, PaneKey};
 use protocol::message::{SentFile, SessionInfo, SessionState, SessionStatus};
@@ -26,12 +27,32 @@ pub enum AlertKind {
         /// The new files, oldest first; never empty.
         files: Vec<SentFile>,
     },
+    /// Claude resolved comments of a previewed file (a pop-up only, never from a status change).
+    CommentsResolved {
+        /// The commented file, as the GUI named it to its daemon.
+        path: PathBuf,
+        /// How many were resolved; never 0.
+        count: usize,
+    },
+    /// Sending comments of a previewed file failed; they stay open (a pop-up only).
+    CommentSendFailed {
+        /// The commented file, as the GUI named it to its daemon.
+        path: PathBuf,
+        /// Why, readable.
+        reason: String,
+    },
 }
 
 impl AlertKind {
-    /// Whether the alert's badge marks the session's pane unseen. A sent file does not: its badge is the file chip.
+    /// Whether the alert's badge marks the session's pane unseen. Only a status change does: a sent file's badge is
+    /// the file chip, and comment pop-ups have no badge.
     pub fn marks_unseen(&self) -> bool {
-        !matches!(self, AlertKind::FileSent { .. })
+        matches!(self, AlertKind::NeedsInput { .. } | AlertKind::Finished)
+    }
+
+    /// Whether it is a status change (Needs input, Finished).
+    pub fn is_status(&self) -> bool {
+        matches!(self, AlertKind::NeedsInput { .. } | AlertKind::Finished)
     }
 }
 
@@ -173,6 +194,10 @@ pub fn alert_channels(
         AlertKind::NeedsInput { .. } => (&alerts.needs_input, false),
         AlertKind::Finished => (&alerts.finished, false),
         AlertKind::FileSent { .. } => (&alerts.file_sent, preview_in_view && window_active),
+        // Comment pop-ups are shown straight away and have no other channel.
+        AlertKind::CommentsResolved { .. } | AlertKind::CommentSendFailed { .. } => {
+            return Channels { popup: true, ..Channels::default() };
+        }
     };
     let is_file = matches!(kind, AlertKind::FileSent { .. });
     if quiet || (!is_file && !alerts.when_visible && visible && window_active) {
@@ -249,6 +274,12 @@ pub fn describe(kind: &AlertKind, title: &str, last_prompt: Option<&str>) -> (St
             };
             return (format!("File sent · {title}"), body);
         }
+        AlertKind::CommentsResolved { path, count } => {
+            return (crate::comments::resolved_heading(*count), crate::preview::file_name(path));
+        }
+        AlertKind::CommentSendFailed { path, reason } => {
+            return (COMMENT_SEND_FAILED.to_string(), format!("{}: {reason}", crate::preview::file_name(path)));
+        }
     };
     let body = reason.map(str::to_string).unwrap_or_else(|| {
         let snippet = last_prompt.map(prompt_snippet).unwrap_or_default();
@@ -256,6 +287,9 @@ pub fn describe(kind: &AlertKind, title: &str, last_prompt: Option<&str>) -> (St
     });
     (format!("{status} · {title}"), body)
 }
+
+/// The pop-up heading of a failed comment send.
+pub const COMMENT_SEND_FAILED: &str = "Couldn't send comments";
 
 /// The pop-up heading for `count` new files.
 pub fn file_sent_heading(count: usize) -> String {
@@ -639,6 +673,34 @@ mod tests {
         assert!(AlertKind::Finished.marks_unseen());
         assert!(AlertKind::NeedsInput { reason: None }.marks_unseen());
         assert!(!AlertKind::FileSent { files: vec![sent("a", 1, false)] }.marks_unseen());
+        assert!(!AlertKind::CommentsResolved { path: "/r/a.md".into(), count: 1 }.marks_unseen());
+        assert!(!AlertKind::CommentSendFailed { path: "/r/a.md".into(), reason: "x".into() }.marks_unseen());
+    }
+
+    #[test]
+    fn comment_pop_ups_have_only_the_pop_up() {
+        let alerts = settings();
+        for kind in [
+            AlertKind::CommentsResolved { path: "/r/plan.md".into(), count: 2 },
+            AlertKind::CommentSendFailed { path: "/r/plan.md".into(), reason: "no socket".into() },
+        ] {
+            assert_eq!(
+                alert_channels(&alerts, &kind, false, false, false),
+                Channels { badge: false, popup: true, notification: false, sound: None }
+            );
+        }
+        assert_eq!(
+            describe(&AlertKind::CommentsResolved { path: "/r/plan.md".into(), count: 2 }, "t", None),
+            ("Claude resolved 2 comments".into(), "plan.md".into())
+        );
+        assert_eq!(
+            describe(
+                &AlertKind::CommentSendFailed { path: "/r/plan.md".into(), reason: "no socket".into() },
+                "t",
+                None
+            ),
+            ("Couldn't send comments".into(), "plan.md: no socket".into())
+        );
     }
 
     #[test]

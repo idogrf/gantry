@@ -43,7 +43,7 @@ fn closed_label(files: &[SentFile]) -> String {
 /// What to send each host's daemon with `WatchSentFiles`: the hosts (among `connected`) whose wanted session list
 /// differs from the one `sent` last, with the new list (empty when the host lost its last preview). A `fresh` host
 /// (its session list just arrived, so possibly a daemon that still watches old sessions) always gets its list.
-fn watch_changes(
+pub(super) fn watch_changes(
     want: &BTreeMap<HostId, Vec<String>>,
     sent: &HashMap<HostId, Vec<String>>,
     fresh: &HashSet<HostId>,
@@ -542,6 +542,7 @@ impl WorkspaceView {
         self.mark_previews_seen(window, cx);
         self.ask_previews(window, cx);
         self.pdf_refresh(cx);
+        self.sync_comment_watch(cx);
     }
 
     /// The task that hands each helper message to the renderer as it arrives (all that are waiting at once), then
@@ -953,7 +954,7 @@ impl WorkspaceView {
     }
 
     /// The file preview `leaf` shows, as its key and sent-file id.
-    fn active_file(&self, leaf: NodeId, cx: &App) -> Option<(FileKey, String)> {
+    pub(super) fn active_file(&self, leaf: NodeId, cx: &App) -> Option<(FileKey, String)> {
         let host = self.workspace.leaves.get(&leaf)?.host.clone();
         let file = self.workspace.preview_active(leaf, self.sidebar.read(cx).sessions())?;
         Some((FileKey { host, path: file.path.clone() }, file.id.clone()))
@@ -1406,8 +1407,9 @@ impl WorkspaceView {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_file_counts(counts, badge, cx));
     }
 
-    /// Send each connected host the sessions its preview panes follow, when that list changed.
-    pub(super) fn sync_watch(&mut self, _cx: &mut Context<Self>) {
+    /// Send each connected host the sessions its preview panes follow, and the markdown files on screen whose comments
+    /// it watches, when those lists changed.
+    pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let connected: Vec<HostId> =
             self.hosts.iter().filter(|(_, conn)| conn.connected).map(|(host, _)| host.clone()).collect();
         let changes =
@@ -1423,6 +1425,7 @@ impl WorkspaceView {
                 self.watch_sent.insert(host, sessions);
             }
         }
+        self.sync_comment_watch(cx);
     }
 
     /// Follow a click on a link of preview `leaf`'s markdown document: a web address opens in the browser and a file

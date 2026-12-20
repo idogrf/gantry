@@ -252,9 +252,6 @@ pub(crate) fn chip(
 ) -> gpui::AnyElement {
     let chip = div()
         .id(("comment-chip", generation))
-        .absolute()
-        .left(px(origin.0))
-        .top(px(origin.1))
         .occlude()
         .flex()
         .items_center()
@@ -282,7 +279,13 @@ pub(crate) fn chip(
         .when_some(key_label(keystroke), |chip, key| {
             chip.child(div().opacity(0.65).font_weight(FontWeight::MEDIUM).child(key))
         });
-    fade_in(chip, ("comment-chip-fade", generation), FadeKind::Card, animate)
+    // The fade moves the element itself (relative), so the place is set on a wrapper.
+    div()
+        .absolute()
+        .left(px(origin.0))
+        .top(px(origin.1))
+        .child(fade_in(chip, ("comment-chip-fade", generation), FadeKind::Card, animate))
+        .into_any_element()
 }
 
 /// What the card shows besides its own state.
@@ -338,12 +341,6 @@ pub(crate) fn card(
     };
     let element = div()
         .id(("comment-card", look.generation))
-        .absolute()
-        .left(px(look.place.x))
-        .map(|el| match look.place.edge {
-            Edge::Top(top) => el.top(px(top)),
-            Edge::Bottom(bottom) => el.bottom(px(bottom)),
-        })
         .w(px(look.place.width))
         .max_h(px(look.place.max_height))
         .overflow_hidden()
@@ -384,10 +381,10 @@ pub(crate) fn card(
                 .flex()
                 .items_center()
                 .gap(theme.ui(8.))
-                .child(div().flex_1().text_xs().text_color(rgb(theme.tokens.muted)).child(hint))
+                .child(div().flex_1().min_w_0().text_xs().text_color(rgb(theme.tokens.muted)).child(hint))
                 .children(buttons),
         );
-    fade_in(element, ("comment-card-fade", look.generation), FadeKind::Card, look.animate)
+    placed(look.place, fade_in(element, ("comment-card-fade", look.generation), FadeKind::Card, look.animate))
 }
 
 /// The amber of the bypass line and of sent comments: the Needs input dot.
@@ -542,12 +539,6 @@ pub(crate) fn thread(
     });
     let element = div()
         .id(("comment-thread", look.generation))
-        .absolute()
-        .left(px(look.place.x))
-        .map(|el| match look.place.edge {
-            Edge::Top(top) => el.top(px(top)),
-            Edge::Bottom(bottom) => el.bottom(px(bottom)),
-        })
         .w(px(look.place.width))
         .max_h(px(look.place.max_height))
         .overflow_y_scroll()
@@ -572,7 +563,20 @@ pub(crate) fn thread(
         )
         .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
         .children(items);
-    fade_in(element, ("comment-thread-fade", look.generation), FadeKind::Card, look.animate)
+    placed(look.place, fade_in(element, ("comment-thread-fade", look.generation), FadeKind::Card, look.animate))
+}
+
+/// `card` at `place` in the body. The fade moves the card itself (relative), so the place is set on a wrapper.
+fn placed(place: CardPlace, card: gpui::AnyElement) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .left(px(place.x))
+        .map(|el| match place.edge {
+            Edge::Top(top) => el.top(px(top)),
+            Edge::Bottom(bottom) => el.bottom(px(bottom)),
+        })
+        .child(card)
+        .into_any_element()
 }
 
 /// A small outlined button of the comments card (Edit, Delete, Reopen); dimmed and inert when not `enabled`.

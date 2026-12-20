@@ -283,6 +283,7 @@ mod tests {
             container: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
             host: protocol::host::HostId::local(),
         }
     }

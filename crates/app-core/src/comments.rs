@@ -2,13 +2,14 @@
 //! goes and what blocks it.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use protocol::comments::{Comment, CommentState, NewComment};
 use protocol::host::HostId;
 use protocol::message::{SessionInfo, SessionState};
 
-use crate::comment_anchor::Anchor;
+use crate::comment_anchor::{Anchor, Found, locate};
 use crate::preview::{FileKind, kind_of};
 use crate::sessions::SessionStore;
 use crate::workspace::PreviewLeaf;
@@ -156,6 +157,136 @@ pub fn new_comment(anchor: &Anchor, text: String) -> NewComment {
 /// The pop-up heading for `count` comments Claude resolved.
 pub fn resolved_heading(count: usize) -> String {
     if count == 1 { "Claude resolved 1 comment".to_string() } else { format!("Claude resolved {count} comments") }
+}
+
+/// The word for a comment's state on its tag.
+pub fn state_tag(state: CommentState) -> &'static str {
+    match state {
+        CommentState::Open => "open",
+        CommentState::Sent => "sent",
+        CommentState::Resolved => "resolved",
+    }
+}
+
+/// What the list says for a comment whose passage is no longer in the document.
+pub const PASSAGE_CHANGED: &str = "passage changed";
+
+/// Where a comment's passage is in the document shown now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// The comment's id.
+    pub id: String,
+    /// Its state.
+    pub state: CommentState,
+    /// Its passage, or `Found::Lost`.
+    pub found: Found,
+}
+
+/// Look every comment's passage up in a document of `blocks` (the blocks' plain texts), in the comments' order.
+pub fn place(blocks: &[&str], comments: &[Comment]) -> Vec<Placed> {
+    comments
+        .iter()
+        .map(|comment| {
+            let anchor = Anchor {
+                quote: comment.quote.clone(),
+                before: comment.before.clone(),
+                after: comment.after.clone(),
+                block: comment.block,
+            };
+            Placed { id: comment.id.clone(), state: comment.state, found: locate(blocks, &anchor) }
+        })
+        .collect()
+}
+
+/// The highlights of block `block`: the byte range and state of each comment found there, by id.
+pub fn highlights(placed: &[Placed], block: usize) -> Vec<(Range<usize>, CommentState, &str)> {
+    placed
+        .iter()
+        .filter_map(|placed| match &placed.found {
+            Found::At { block: at, range } if *at == block => Some((range.clone(), placed.state, placed.id.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The margin marker beside a block with comments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarginMarker {
+    /// The comments found in the block that are not resolved (the number shown).
+    pub count: usize,
+    /// Every comment found there is resolved (a ✓ instead of the number).
+    pub resolved: bool,
+    /// The ids of every comment found there, oldest first (a click shows them).
+    pub ids: Vec<String>,
+}
+
+/// The marker for the comments found in `blocks` (one block, or a table row's cells); `None` without any.
+pub fn marker_for_block(placed: &[Placed], blocks: &[usize]) -> Option<MarginMarker> {
+    let found: Vec<&Placed> = placed
+        .iter()
+        .filter(|placed| matches!(&placed.found, Found::At { block, .. } if blocks.contains(block)))
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let count = found.iter().filter(|placed| placed.state != CommentState::Resolved).count();
+    Some(MarginMarker { count, resolved: count == 0, ids: found.iter().map(|placed| placed.id.clone()).collect() })
+}
+
+/// The floating bar's text: `count` opens the list; `send` shows the Send comments button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarLabel {
+    /// The counts (`3 comments not sent`, `1 sent · 2 resolved`).
+    pub count: String,
+    /// Comments wait to be sent.
+    pub send: bool,
+}
+
+/// The bar for `open`, `sent` and `resolved` comments; `None` when the file has none.
+pub fn bar_label(open: usize, sent: usize, resolved: usize) -> Option<BarLabel> {
+    if open > 0 {
+        let noun = if open == 1 { "comment" } else { "comments" };
+        return Some(BarLabel { count: format!("{open} {noun} not sent"), send: true });
+    }
+    let parts: Vec<String> = [(sent, "sent"), (resolved, "resolved")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, word)| format!("{n} {word}"))
+        .collect();
+    (!parts.is_empty()).then(|| BarLabel { count: parts.join(" · "), send: false })
+}
+
+/// One row of the comments list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRow {
+    /// The comment's id.
+    pub id: String,
+    /// Its state.
+    pub state: CommentState,
+    /// The comment.
+    pub text: String,
+    /// The quoted passage.
+    pub quote: String,
+    /// Where the passage is now: its block, `None` when lost (`PASSAGE_CHANGED`).
+    pub block: Option<usize>,
+}
+
+/// The list's rows, oldest first: resolved comments only with `show_resolved`.
+pub fn list_rows(comments: &[Comment], placed: &[Placed], show_resolved: bool) -> Vec<ListRow> {
+    comments
+        .iter()
+        .filter(|comment| show_resolved || comment.state != CommentState::Resolved)
+        .map(|comment| ListRow {
+            id: comment.id.clone(),
+            state: comment.state,
+            text: comment.text.clone(),
+            quote: comment.quote.clone(),
+            block: placed.iter().find(|placed| placed.id == comment.id).and_then(|placed| match placed.found {
+                Found::At { block, .. } => Some(block),
+                Found::Lost => None,
+            }),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -373,5 +504,75 @@ mod tests {
     fn resolved_heading_counts() {
         assert_eq!(resolved_heading(1), "Claude resolved 1 comment");
         assert_eq!(resolved_heading(3), "Claude resolved 3 comments");
+    }
+
+    fn on(id: &str, state: CommentState, quote: &str, block: usize) -> Comment {
+        Comment { quote: quote.into(), block, ..comment(id, state) }
+    }
+
+    #[test]
+    fn bar_label_table() {
+        let label = |count: &str, send| Some(BarLabel { count: count.into(), send });
+        for ((open, sent, resolved), want) in [
+            ((0, 0, 0), None),
+            ((1, 0, 0), label("1 comment not sent", true)),
+            ((3, 0, 0), label("3 comments not sent", true)),
+            ((2, 1, 4), label("2 comments not sent", true)),
+            ((0, 2, 0), label("2 sent", false)),
+            ((0, 0, 3), label("3 resolved", false)),
+            ((0, 1, 2), label("1 sent · 2 resolved", false)),
+        ] {
+            assert_eq!(bar_label(open, sent, resolved), want, "{open} open, {sent} sent, {resolved} resolved");
+        }
+    }
+
+    #[test]
+    fn marker_for_block_counts_and_checks() {
+        let blocks = ["alpha beta", "gamma delta", "epsilon"];
+        let comments = vec![
+            on("c1", CommentState::Open, "beta", 0),
+            on("c2", CommentState::Sent, "alpha", 0),
+            on("c3", CommentState::Resolved, "alpha beta", 0),
+            on("c4", CommentState::Resolved, "gamma", 1),
+            on("c5", CommentState::Resolved, "delta", 1),
+        ];
+        let placed = place(&blocks, &comments);
+        let marker = marker_for_block(&placed, &[0]).unwrap();
+        assert_eq!((marker.count, marker.resolved), (2, false));
+        assert_eq!(marker.ids, ["c1", "c2", "c3"]);
+        let done = marker_for_block(&placed, &[1]).unwrap();
+        assert_eq!((done.count, done.resolved), (0, true));
+        assert_eq!(marker_for_block(&placed, &[2]), None);
+        // A table row sums its cells.
+        assert_eq!(marker_for_block(&placed, &[0, 1]).unwrap().ids.len(), 5);
+    }
+
+    #[test]
+    fn list_rows_hide_resolved_until_shown() {
+        let blocks = ["one two three"];
+        let comments = vec![
+            on("c1", CommentState::Open, "one", 0),
+            on("c2", CommentState::Resolved, "two", 0),
+            on("c3", CommentState::Sent, "three", 0),
+        ];
+        let placed = place(&blocks, &comments);
+        let ids = |rows: Vec<ListRow>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(ids(list_rows(&comments, &placed, false)), ["c1", "c3"]);
+        assert_eq!(ids(list_rows(&comments, &placed, true)), ["c1", "c2", "c3"]);
+    }
+
+    #[test]
+    fn lost_comment_has_no_highlight_and_a_label() {
+        let blocks = ["the text was rewritten"];
+        let comments = vec![on("c1", CommentState::Sent, "gone passage", 0), on("c2", CommentState::Open, "text", 0)];
+        let placed = place(&blocks, &comments);
+        assert_eq!(placed[0].found, Found::Lost);
+        let marks = highlights(&placed, 0);
+        assert_eq!(marks, vec![(4..8, CommentState::Open, "c2")]);
+        let rows = list_rows(&comments, &placed, false);
+        assert_eq!((rows[0].block, rows[0].state), (None, CommentState::Sent), "it keeps its state");
+        assert_eq!(rows[1].block, Some(0));
+        assert_eq!(marker_for_block(&placed, &[0]).unwrap().ids, ["c2"]);
+        assert_eq!(PASSAGE_CHANGED, "passage changed");
     }
 }

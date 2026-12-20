@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use app_core::bidi::{display_line, is_rtl_letter};
+use app_core::comments::{Placed, highlights, marker_for_block};
 use app_core::preview::{FileKind, kind_of};
 use app_core::theme_colors::mix;
 use gpui::{
@@ -20,8 +21,10 @@ use preview_doc::markdown::{
     AlertKind, Align, Block, BlockKind, ImageSrc, Inline, LinkTarget, Marker, MdDoc, RowKind, RtlText,
 };
 use preview_doc::words::{VisualText, Word, column_fractions};
+use protocol::comments::CommentState;
 
-use crate::assets::COPY_ICON;
+use crate::assets::{COMMENT_ICON, COPY_ICON};
+use crate::comment_card::state_color;
 use crate::preview_view::{BlockSelection, Content, PreviewView};
 use crate::terminal_view::pane_font;
 use crate::theme::{RADIUS_SMALL, RADIUS_TINY, Theme, UI_FONT, ansi_color, token_color};
@@ -47,6 +50,10 @@ pub(crate) struct RowState {
     pub viewport: f32,
     /// The text selection (one block).
     pub selection: Option<BlockSelection>,
+    /// Where the file's comments are in the document (highlights and margin markers).
+    pub placed: Rc<Vec<Placed>>,
+    /// Rows keep a column on their outer side for the margin markers (the file has comments).
+    pub margin: bool,
 }
 
 /// A press or a drag on text.
@@ -65,6 +72,62 @@ impl Gesture {
     }
 }
 
+/// The width in px (at UI scale 1) of the column kept for margin markers while a file has comments.
+const MARGIN: f32 = 32.0;
+
+/// How a commented passage looks on its text: a fill (open and sent) and an underline in its state's color (a thin
+/// muted one once resolved).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommentMark {
+    /// The commented bytes of the text.
+    pub range: Range<usize>,
+    /// The fill; `None` once resolved.
+    pub background: Option<Hsla>,
+    /// The underline.
+    pub underline: UnderlineStyle,
+}
+
+/// The marks of the comments found in block `block`.
+pub(crate) fn comment_marks(placed: &[Placed], block: usize, theme: &Theme) -> Vec<CommentMark> {
+    highlights(placed, block)
+        .into_iter()
+        .map(|(range, state, _)| {
+            let resolved = state == CommentState::Resolved;
+            CommentMark {
+                range,
+                background: (!resolved).then(|| hsla(mix(theme.tokens.accent, theme.tokens.terminal, 0.18))),
+                underline: UnderlineStyle {
+                    thickness: px(if resolved { 1. } else { 2. }),
+                    color: Some(hsla(if resolved { theme.tokens.muted } else { state_color(state, theme) })),
+                    wavy: false,
+                },
+            }
+        })
+        .collect()
+}
+
+/// `runs` with every mark of `marks` painted on its range.
+fn paint_marks(runs: Vec<TextRun>, marks: &[CommentMark]) -> Vec<TextRun> {
+    marks.iter().fold(runs, |runs, mark| {
+        paint_range(runs, mark.range.clone(), |run| {
+            if mark.background.is_some() {
+                run.background_color = mark.background;
+            }
+            run.underline = Some(mark.underline);
+        })
+    })
+}
+
+/// The look of byte `offset` under `marks` (the last mark over it wins), applied to `run`.
+fn mark_run(run: &mut TextRun, marks: &[CommentMark], offset: usize) {
+    for mark in marks.iter().filter(|mark| mark.range.contains(&offset)) {
+        if mark.background.is_some() {
+            run.background_color = mark.background;
+        }
+        run.underline = Some(mark.underline);
+    }
+}
+
 /// Reports a gesture with the logical byte offset it landed on, in the unit the text stands for.
 pub(crate) type Hit = Rc<dyn Fn(Gesture, usize, &mut App)>;
 
@@ -74,6 +137,8 @@ pub(crate) struct Interact {
     pub hit: Hit,
     /// The selected bytes of this text, painted.
     pub selected: Option<Range<usize>>,
+    /// The commented passages of this text, painted under the selection.
+    pub marks: Vec<CommentMark>,
 }
 
 /// The offset of a press or drag on block `block`.
@@ -492,6 +557,11 @@ fn selection_background(theme: &Theme) -> Hsla {
 
 /// Split `runs` at the ends of `range` and give the part inside the selection background.
 fn paint_selection(runs: Vec<TextRun>, range: Range<usize>, background: Hsla) -> Vec<TextRun> {
+    paint_range(runs, range, |run| run.background_color = Some(background))
+}
+
+/// Split `runs` at the ends of `range` and change the part inside with `paint`.
+fn paint_range(runs: Vec<TextRun>, range: Range<usize>, paint: impl Fn(&mut TextRun)) -> Vec<TextRun> {
     let mut out = Vec::with_capacity(runs.len() + 2);
     let mut at = 0;
     for run in runs {
@@ -503,7 +573,9 @@ fn paint_selection(runs: Vec<TextRun>, range: Range<usize>, background: Hsla) ->
             if from > at {
                 out.push(TextRun { len: from - at, ..run.clone() });
             }
-            out.push(TextRun { len: to - from, background_color: Some(background), ..run.clone() });
+            let mut inside = TextRun { len: to - from, ..run.clone() };
+            paint(&mut inside);
+            out.push(inside);
             if to < end {
                 out.push(TextRun { len: end - to, ..run });
             }
@@ -668,12 +740,13 @@ fn text_block(
     let code = pane_font(Some(&state.code_font));
     let selected = state.selection.filter(|s| s.block == block_ix).map(|s| s.range());
     let hit = block_hit(cx.entity(), block_ix);
+    let marks = comment_marks(&state.placed, block_ix, theme);
     if let Some(rtl) = &block.rtl {
         let words = match text_route(state.rtl, true) {
             Route::Display => &rtl.visual,
             _ => &rtl.logical,
         };
-        let interact = Interact { hit, selected };
+        let interact = Interact { hit, selected, marks };
         return frame.child(rtl_text(
             doc,
             block_ix,
@@ -688,7 +761,11 @@ fn text_block(
             cx,
         ));
     }
-    let runs = text_runs(block, doc, &base, &code, theme, selected);
+    let runs = paint_marks(text_runs(block, doc, &base, &code, theme, None), &marks);
+    let runs = match selected {
+        Some(range) if range.start < range.end => paint_selection(runs, range, selection_background(theme)),
+        _ => runs,
+    };
     let styled = StyledText::new(SharedString::from(block.text.clone())).with_runs(runs);
     let frame = layout_pointer(frame, &hit, styled.layout().clone(), align, |at| at);
     let links: Vec<(Range<usize>, LinkTarget)> = block
@@ -768,6 +845,7 @@ fn rtl_text(
             None => (TextRun { font: base.font(), color: base.color, ..Default::default() }, None),
         };
         run.len = len;
+        mark_run(&mut run, &interact.marks, offset);
         if interact.selected.as_ref().is_some_and(|range| range.contains(&offset)) {
             run.background_color = Some(background);
         }
@@ -867,14 +945,25 @@ pub(crate) fn code_line(
         let chars = div().flex().min_w_0().when(wrap, |d| d.flex_wrap()).children(order.into_iter().map(|(at, ch)| {
             let color = token_color(token_at(spans, at), theme);
             let shown = interact.selected.as_ref().is_some_and(|range| range.contains(&at));
-            let cell = div().text_color(rgb(color)).when(shown, |d| d.bg(background)).child(ch.to_string());
+            let mark = interact.marks.iter().rev().find(|mark| mark.range.contains(&at));
+            let cell = div()
+                .text_color(rgb(color))
+                .when_some(mark, |d, mark| {
+                    let d = d.border_b(mark.underline.thickness).border_color(mark.underline.color.unwrap_or_default());
+                    match mark.background {
+                        Some(fill) => d.bg(fill),
+                        None => d,
+                    }
+                })
+                .when(shown, |d| d.bg(background))
+                .child(ch.to_string());
             offset_pointer(cell, &interact.hit, at)
         }));
         // The space after the characters is a target of its own (a sibling, so it never overrides a character).
         let rest = offset_pointer(div().flex_1().min_w(px(4.)), &interact.hit, line.len());
         return div().w_full().flex().child(chars).child(rest).into_any_element();
     }
-    let mut runs = token_runs(line.len(), spans.iter().cloned(), font, theme);
+    let mut runs = paint_marks(token_runs(line.len(), spans.iter().cloned(), font, theme), &interact.marks);
     if let Some(range) = interact.selected.clone() {
         runs = paint_selection(runs, range, background);
     }
@@ -925,7 +1014,73 @@ pub(crate) fn row(
             .child(kind.title())
             .into_any_element(),
     };
-    framed(content, doc, ix, state.mirror, theme)
+    let marker = state.margin.then(|| margin_marker(doc, ix, state, theme, cx)).flatten();
+    framed(content, doc, ix, state, theme, marker)
+}
+
+/// The blocks whose comments the margin marker of row `ix` counts: its text, the first row of a code block, or a
+/// table row's cells.
+fn row_blocks(doc: &MdDoc, ix: usize) -> Vec<usize> {
+    match doc.rows.get(ix).map(|row| &row.kind) {
+        Some(RowKind::Text { block } | RowKind::Item { block, .. }) => vec![*block],
+        Some(RowKind::Code { block, lines }) if lines.start == 0 => vec![*block],
+        Some(RowKind::TableRow { cells, .. }) => cells.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The margin marker of row `ix` (comment icon and the count of comments not resolved, or ✓ when all are), on the
+/// row's outer side; a press shows its comments.
+fn margin_marker(
+    doc: &MdDoc,
+    ix: usize,
+    state: &RowState,
+    theme: &Theme,
+    cx: &mut Context<PreviewView>,
+) -> Option<AnyElement> {
+    let marker = marker_for_block(&state.placed, &row_blocks(doc, ix))?;
+    let color = if marker.resolved {
+        state_color(CommentState::Resolved, theme)
+    } else {
+        state_color(CommentState::Open, theme)
+    };
+    let gap = doc.rows.get(ix).map_or(0.0, |row| row.space_above);
+    let ids = marker.ids.clone();
+    let el = div()
+        .id(("md-marker", ix))
+        .absolute()
+        .top(theme.ui(gap))
+        .when(state.mirror, |d| d.left(theme.ui(4.)))
+        .when(!state.mirror, |d| d.right(theme.ui(4.)))
+        .h(theme.ui(20.))
+        .min_w(theme.ui(24.))
+        .px(theme.ui(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(theme.ui(2.))
+        .rounded(px(RADIUS_SMALL))
+        .bg(rgb(theme.tokens.raised))
+        .border_1()
+        .border_color(rgb(theme.tokens.line))
+        .font_family(UI_FONT)
+        .text_size(theme.ui(11.))
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .hover(|style| style.border_color(rgb(color)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.view_comments(ids.clone(), event.position, cx);
+            }),
+        );
+    let el = if marker.resolved {
+        el.child("✓")
+    } else {
+        el.child(svg().path(COMMENT_ICON).size(theme.ui(11.)).text_color(rgb(color))).child(marker.count.to_string())
+    };
+    Some(el.into_any_element())
 }
 
 /// The size an image is drawn at: its natural size, shrunk (aspect kept) to fit `width`, never enlarged.
@@ -938,10 +1093,15 @@ pub(crate) fn image_box(natural: (f32, f32), width: f32) -> (f32, f32) {
 
 /// The width in px left for the content of row `ix` in a list `viewport` px wide: the text column's width less its
 /// padding, the list indent and the quote bars; unbounded before the list was laid out.
-fn room(doc: &MdDoc, ix: usize, viewport: f32, theme: &Theme) -> f32 {
-    let Some(row) = doc.rows.get(ix).filter(|_| viewport > 0.0) else { return f32::MAX };
+fn room(doc: &MdDoc, ix: usize, state: &RowState, theme: &Theme) -> f32 {
+    let Some(row) = doc.rows.get(ix).filter(|_| state.viewport > 0.0) else { return f32::MAX };
     let ui = |px: f32| f32::from(theme.ui(px));
-    viewport.min(ui(MAX_WIDTH)) - ui(32.) - ui(INDENT * f32::from(row.indent)) - ui(20.) * f32::from(row.quote)
+    let margin = if state.margin { ui(MARGIN) } else { 0.0 };
+    state.viewport.min(ui(MAX_WIDTH))
+        - ui(32.)
+        - margin
+        - ui(INDENT * f32::from(row.indent))
+        - ui(20.) * f32::from(row.quote)
 }
 
 /// One line of muted or linked text for an image row. Right-to-left text is never handed to the shaper as one run.
@@ -974,9 +1134,9 @@ fn image_row(
     let body = match &item.src {
         ImageSrc::File(path) if !matches!(kind_of(path), FileKind::Image(_)) => note("Not an image"),
         ImageSrc::File(_) => match &state.image {
-            Some(Content::Image { .. }) if room(doc, ix, state.viewport, theme) <= 0.0 => alt_line(),
+            Some(Content::Image { .. }) if room(doc, ix, state, theme) <= 0.0 => alt_line(),
             Some(Content::Image { image, natural }) => {
-                let (width, height) = image_box(*natural, room(doc, ix, state.viewport, theme));
+                let (width, height) = image_box(*natural, room(doc, ix, state, theme));
                 gpui::img(image.clone())
                     .w(px(width))
                     .h(px(height))
@@ -1089,6 +1249,7 @@ fn code_row(
     };
     let selection = state.selection.filter(|s| s.block == block_ix).map(|s| s.range());
     let hit = block_hit(cx.entity(), block_ix);
+    let marks = comment_marks(&state.placed, block_ix, theme);
     let body = text.split('\n').enumerate().map(|(n, line)| {
         let spans: Vec<(Range<usize>, Token)> = highlights
             .map(|h| h.line(lines.start + n).iter().map(|s| (s.range.clone(), s.token)).collect())
@@ -1097,6 +1258,13 @@ fn code_row(
         let interact = Interact {
             hit: shifted(&hit, base),
             selected: selection.as_ref().and_then(|range| clip_range(range, base, line.len())),
+            marks: marks
+                .iter()
+                .filter_map(|mark| {
+                    let range = clip_range(&mark.range, base, line.len())?;
+                    Some(CommentMark { range, ..mark.clone() })
+                })
+                .collect(),
         };
         div().w_full().min_h(line_height).child(code_line(line, &spans, &font, state.rtl, true, theme, &interact))
     });
@@ -1164,7 +1332,7 @@ fn table_row(
     let weight = if header { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
     let look = Look { size: BODY, line: BODY_LINE, weight, color: theme.tokens.text };
     // Mirrored: the columns show in reverse order, each with its own cell.
-    let width = room(doc, ix, state.viewport, theme);
+    let width = room(doc, ix, state, theme);
     let pad = f32::from(theme.ui(26.)) + 1.0;
     let fractions =
         column_fractions(&table.widest, &table.longest, if width > 1e6 { 0.0 } else { width }, state.char_px, pad);
@@ -1203,7 +1371,16 @@ fn table_row(
 
 /// The row's content with its quote bars, list indent and the space above it. A bar that the row above shares runs
 /// through the gap.
-fn framed(content: AnyElement, doc: &MdDoc, ix: usize, mirror: bool, theme: &Theme) -> AnyElement {
+fn framed(
+    content: AnyElement,
+    doc: &MdDoc,
+    ix: usize,
+    state: &RowState,
+    theme: &Theme,
+    marker: Option<AnyElement>,
+) -> AnyElement {
+    let mirror = state.mirror;
+    let margin = if state.margin { theme.ui(16. + MARGIN) } else { theme.ui(16.) };
     let row = &doc.rows[ix];
     let previous = ix.checked_sub(1).and_then(|p| doc.rows.get(p));
     let shared = previous.map_or(0, |p| p.quote.min(row.quote));
@@ -1226,13 +1403,25 @@ fn framed(content: AnyElement, doc: &MdDoc, ix: usize, mirror: bool, theme: &The
         .justify_center()
         .when(ix == 0, |d| d.pt(theme.ui(16.)))
         .when(ix + 1 == doc.rows.len(), |d| d.pb(theme.ui(16.)))
-        .child(div().w_full().max_w(theme.ui(MAX_WIDTH)).px(theme.ui(16.)).when(shared == 0, |d| d.pt(gap)).child(el))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .max_w(theme.ui(MAX_WIDTH))
+                .px(theme.ui(16.))
+                .when(mirror, |d| d.pl(margin))
+                .when(!mirror, |d| d.pr(margin))
+                .when(shared == 0, |d| d.pt(gap))
+                .child(el)
+                .children(marker),
+        )
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app_core::comment_anchor::Found;
     use app_core::settings::{ProjectColors, StatusFills};
     use app_core::theme_colors::{Preset, tokens};
     use gpui::{FontStyle, FontWeight, font, rgb};
@@ -1310,6 +1499,28 @@ mod tests {
         assert_eq!(runs[0].len, 2, "fn");
         assert_eq!(runs[0].color, rgb(crate::theme::token_color(Token::Keyword, &theme)).into());
         assert_eq!(runs[0].font.family, "Mono");
+    }
+
+    #[test]
+    fn comments_fill_open_and_sent_and_underline_resolved() {
+        let theme = theme();
+        let placed = vec![
+            Placed { id: "c1".into(), state: CommentState::Open, found: Found::At { block: 0, range: 0..2 } },
+            Placed { id: "c2".into(), state: CommentState::Sent, found: Found::At { block: 0, range: 2..4 } },
+            Placed { id: "c3".into(), state: CommentState::Resolved, found: Found::At { block: 0, range: 4..6 } },
+            Placed { id: "c4".into(), state: CommentState::Open, found: Found::Lost },
+            Placed { id: "c5".into(), state: CommentState::Open, found: Found::At { block: 1, range: 0..1 } },
+        ];
+        let marks = comment_marks(&placed, 0, &theme);
+        assert_eq!(marks.len(), 3, "only block 0's found comments");
+        assert!(marks[0].background.is_some() && marks[1].background.is_some());
+        assert_eq!(marks[2].background, None, "a resolved passage loses its fill");
+        assert_eq!(marks[2].underline.thickness, px(1.));
+        let (runs, _) = runs_of("abcdef", None);
+        let runs = paint_marks(runs, &marks);
+        assert_eq!(starts(&runs), [0, 2, 4]);
+        assert_eq!(runs[0].underline.and_then(|u| u.color), Some(hsla(theme.tokens.accent)));
+        assert_eq!(runs[1].underline.and_then(|u| u.color), Some(hsla(state_color(CommentState::Sent, &theme))));
     }
 
     #[test]

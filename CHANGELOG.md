@@ -5,6 +5,9 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- **Comments on previews** - Select text in a previewed markdown file to comment on it; send a comment to Claude at once or collect several and send them together. Claude resolves each with a note. Needs a daemon restart.
+
 ## [0.17.0] - 2026-12-17
 
 **TL;DR** Pause a session to free its memory, read PDFs in the preview, mark the session you're working on, and restart a session with Claude in Chrome. Sessions waiting on a background shell now look different, and the sidebar icons are tidier. Needs a daemon restart.

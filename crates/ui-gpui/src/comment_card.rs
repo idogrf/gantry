@@ -2,7 +2,8 @@
 //! multi-line text field, **Add comment** and **Send comment**; the pure rules for the buttons and the placement.
 
 use app_core::comment_anchor::Anchor;
-use app_core::comments::SendBlock;
+use app_core::comments::{SendBlock, state_tag};
+use app_core::session_tree::{Tone, age};
 use app_core::shortcuts::{self, Platform};
 use app_core::text_field::TextField;
 use gpui::{
@@ -12,8 +13,9 @@ use gpui::{
 
 use crate::assets::COMMENT_ICON;
 use crate::hover_card;
-use crate::preview_view::{PreviewEvent, PreviewView, bidi_label, plain_card};
+use crate::preview_view::{PreviewEvent, PreviewView, bidi_label, now_ms, plain_card};
 use crate::theme::{FadeKind, RADIUS, RADIUS_SMALL, Theme, UI_FONT, fade_in};
+use protocol::comments::{Comment, CommentState};
 
 /// The card's width in px at UI scale 1 (the mockup's).
 const CARD_WIDTH: f32 = 380.0;
@@ -32,8 +34,8 @@ const LINE: f32 = 24.0;
 /// The amber line shown while a Send reaches a session in bypass-permissions mode.
 pub(crate) const BYPASS_LINE: &str = "This session holds messages until you approve them";
 
-/// A comment being written on a passage of the active markdown file. It lives in the preview view, so it keeps its text
-/// across model updates; it closes when the active file changes.
+/// A comment being written on a passage of the active markdown file, or an open one being edited. It lives in the
+/// preview view, so it keeps its text across model updates; it closes when the active file changes.
 pub(crate) struct CommentCard {
     /// The passage it is on.
     pub anchor: Anchor,
@@ -41,13 +43,51 @@ pub(crate) struct CommentCard {
     pub field: TextField,
     /// Where it opens, relative to the markdown body (the release that showed the chip); `None` = near the top.
     pub at: Option<(f32, f32)>,
+    /// The id of the open comment being edited; `None` for a new comment.
+    pub editing: Option<String>,
 }
 
 impl CommentCard {
     /// An empty card on `anchor`, opened at `at`.
     pub(crate) fn new(anchor: Anchor, at: Option<(f32, f32)>) -> Self {
-        Self { anchor, field: TextField::default(), at }
+        Self { anchor, field: TextField::default(), at, editing: None }
     }
+
+    /// A card editing `comment`, filled with its text, opened at `at`.
+    pub(crate) fn edit(comment: &Comment, at: Option<(f32, f32)>) -> Self {
+        let anchor = Anchor {
+            quote: comment.quote.clone(),
+            before: comment.before.clone(),
+            after: comment.after.clone(),
+            block: comment.block,
+        };
+        let mut field = TextField::default();
+        field.insert_lines(&comment.text);
+        Self { anchor, field, at, editing: Some(comment.id.clone()) }
+    }
+}
+
+/// The color of a comment state: open in the accent, sent in amber, resolved in the Done green.
+pub(crate) fn state_color(state: CommentState, theme: &Theme) -> u32 {
+    match state {
+        CommentState::Open => theme.tokens.accent,
+        CommentState::Sent => amber(theme),
+        CommentState::Resolved => theme.tone(Tone::Done).dot,
+    }
+}
+
+/// The state tag of a comment: its word on a faint fill of its color.
+pub(crate) fn state_pill(state: CommentState, theme: &Theme) -> gpui::Div {
+    let color = state_color(state, theme);
+    div()
+        .flex_none()
+        .px(theme.ui(7.))
+        .rounded(px(RADIUS_SMALL))
+        .bg(rgba((color << 8) | 0x2e))
+        .text_color(rgb(color))
+        .text_size(theme.ui(10.5))
+        .font_weight(FontWeight::BOLD)
+        .child(state_tag(state))
 }
 
 /// Which of the card's buttons can be pressed, and the line shown when hovering a blocked one.
@@ -280,9 +320,22 @@ pub(crate) fn card(
     };
     let quote = format!("“{quote}”");
     let send_key = key_label(Some(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" }));
-    let hint = format!("{} sends · Esc cancels", send_key.unwrap_or_default());
+    let editing = card.editing.is_some();
+    let verb = if editing { "saves" } else { "sends" };
+    let hint = format!("{} {verb} · Esc cancels", send_key.unwrap_or_default());
     let CardButtons { add, send, reason } = look.buttons;
     let add_reason = reason.clone().filter(|_| !add && !card.field.text().trim().is_empty());
+    let buttons: Vec<gpui::Stateful<gpui::Div>> = if editing {
+        vec![
+            button("comment-cancel", "Cancel", CardAction::Cancel, true, None, theme, cx),
+            button("comment-save", "Save", CardAction::Save, add, add_reason, theme, cx),
+        ]
+    } else {
+        vec![
+            button("comment-add", "Add comment", CardAction::Add, add, add_reason, theme, cx),
+            button("comment-send", "Send comment", CardAction::Send, send, reason, theme, cx),
+        ]
+    };
     let element = div()
         .id(("comment-card", look.generation))
         .absolute()
@@ -325,36 +378,48 @@ pub(crate) fn card(
                 .child(bidi_label(&quote, look.right_to_left)),
         )
         .child(text_area(&card.field, look.focused, theme, cx))
-        .when(look.bypass, |el| el.child(div().text_xs().text_color(rgb(amber(theme))).child(BYPASS_LINE)))
+        .when(look.bypass && !editing, |el| el.child(div().text_xs().text_color(rgb(amber(theme))).child(BYPASS_LINE)))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(theme.ui(8.))
                 .child(div().flex_1().text_xs().text_color(rgb(theme.tokens.muted)).child(hint))
-                .child(button("comment-add", "Add comment", false, add, add_reason, theme, cx))
-                .child(button("comment-send", "Send comment", true, send, reason, theme, cx)),
+                .children(buttons),
         );
     fade_in(element, ("comment-card-fade", look.generation), FadeKind::Card, look.animate)
 }
 
-/// The amber of the bypass line: the Needs input dot.
-fn amber(theme: &Theme) -> u32 {
+/// The amber of the bypass line and of sent comments: the Needs input dot.
+pub(crate) fn amber(theme: &Theme) -> u32 {
     theme.tone(app_core::session_tree::Tone::NeedsInput).dot
 }
 
-/// One of the card's buttons: Send comment (`send`, the primary one, in the accent fill) or Add comment; dimmed and
-/// inert when not `enabled`; `reason` as its hover line. A click submits the card.
+/// What a button of the card does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardAction {
+    /// Add comment.
+    Add,
+    /// Send comment (primary).
+    Send,
+    /// Save an edited comment (primary).
+    Save,
+    /// Close the card without saving.
+    Cancel,
+}
+
+/// One of the card's buttons: the primary ones (Send comment, Save) in the accent fill; dimmed and inert when not
+/// `enabled`; `reason` as its hover line.
 fn button(
     id: &'static str,
     label: &'static str,
-    send: bool,
+    action: CardAction,
     enabled: bool,
     reason: Option<String>,
     theme: &Theme,
     cx: &mut Context<PreviewView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let primary = send;
+    let primary = matches!(action, CardAction::Send | CardAction::Save);
     let (bg, ink) =
         if primary { (Some(theme.tokens.accent), theme.tokens.on_accent) } else { (None, theme.tokens.text) };
     let border = if primary { theme.tokens.accent } else { theme.tokens.line };
@@ -373,8 +438,164 @@ fn button(
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .when(!enabled, |el| el.opacity(0.45))
-        .when(enabled, |el| el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.submit_card(send, cx))))
+        .when(enabled, |el| {
+            el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| match action {
+                CardAction::Add => this.submit_card(false, cx),
+                CardAction::Send | CardAction::Save => this.submit_card(true, cx),
+                CardAction::Cancel => this.close_card(cx),
+            }))
+        })
         .when_some(reason, |el, reason| el.tooltip(hover_card::tooltip(plain_card(&reason))))
+        .child(label)
+}
+
+/// What the comments card shows besides the comments.
+pub(crate) struct ThreadLook {
+    /// Where it goes in the body.
+    pub place: CardPlace,
+    /// Edit, Delete and Reopen can be used (the host is connected).
+    pub can_change: bool,
+    /// Keys the fade-in: one per opened card.
+    pub generation: u64,
+    /// Fade in (`animateUi` on and the window active).
+    pub animate: bool,
+}
+
+/// The card of the comments on a passage or a block (a highlight or a margin marker was clicked), oldest first: each
+/// with its time and state tag, its text, Claude's note when resolved, and Edit and Delete (open) or Reopen (resolved).
+pub(crate) fn thread(
+    comments: &[&Comment],
+    look: ThreadLook,
+    theme: &Theme,
+    cx: &mut Context<PreviewView>,
+) -> gpui::AnyElement {
+    let now = now_ms();
+    let green = state_color(CommentState::Resolved, theme);
+    let items = comments.iter().enumerate().map(|(n, comment)| {
+        let when = |ms: u64| match age(now, ms).as_str() {
+            "now" => "now".to_string(),
+            short => format!("{short} ago"),
+        };
+        let note = comment.note.clone().filter(|_| comment.state == CommentState::Resolved);
+        let actions: Vec<gpui::Stateful<gpui::Div>> = match comment.state {
+            CommentState::Open => {
+                let (edit, delete) = (comment.id.clone(), comment.id.clone());
+                vec![
+                    small_button(("comment-edit", n), "Edit", look.can_change, theme).when(look.can_change, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| this.start_edit(&edit, cx)))
+                    }),
+                    small_button(("comment-delete", n), "Delete", look.can_change, theme).when(look.can_change, |el| {
+                        el.on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::DeleteComment(delete.clone()))),
+                        )
+                    }),
+                ]
+            }
+            CommentState::Resolved => {
+                let id = comment.id.clone();
+                vec![
+                    small_button(("comment-reopen", n), "Reopen", look.can_change, theme).when(look.can_change, |el| {
+                        el.on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::ReopenComment(id.clone()))))
+                    }),
+                ]
+            }
+            CommentState::Sent => Vec::new(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.ui(3.))
+            .when(n > 0, |el| el.pt(theme.ui(9.)).border_t_1().border_color(rgb(theme.tokens.line)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.ui(8.))
+                    .text_xs()
+                    .text_color(rgb(theme.tokens.muted))
+                    .child(format!("You · {}", when(comment.created_ms)))
+                    .child(state_pill(comment.state, theme)),
+            )
+            .child(div().whitespace_normal().child(comment.text.clone()))
+            .when_some(note, |el, note| {
+                el.child(
+                    div()
+                        .mt(theme.ui(4.))
+                        .px(theme.ui(9.))
+                        .py(theme.ui(7.))
+                        .rounded(px(RADIUS_SMALL))
+                        .bg(rgb(theme.tokens.surface))
+                        .border_l(px(3.))
+                        .border_color(rgb(green))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.tokens.muted))
+                                .child(format!("Claude · {}", when(comment.resolved_ms.unwrap_or(now)))),
+                        )
+                        .child(div().whitespace_normal().child(note)),
+                )
+            })
+            .when(!actions.is_empty(), |el| {
+                el.child(div().mt(theme.ui(4.)).flex().justify_end().gap(theme.ui(6.)).children(actions))
+            })
+    });
+    let element = div()
+        .id(("comment-thread", look.generation))
+        .absolute()
+        .left(px(look.place.x))
+        .map(|el| match look.place.edge {
+            Edge::Top(top) => el.top(px(top)),
+            Edge::Bottom(bottom) => el.bottom(px(bottom)),
+        })
+        .w(px(look.place.width))
+        .max_h(px(look.place.max_height))
+        .overflow_y_scroll()
+        .occlude()
+        .p(theme.ui(12.))
+        .flex()
+        .flex_col()
+        .gap(theme.ui(0.))
+        .rounded(px(RADIUS))
+        .bg(rgb(theme.tokens.raised))
+        .border_1()
+        .border_color(rgb(theme.tokens.line))
+        .font_family(UI_FONT)
+        .text_sm()
+        .text_color(rgb(theme.tokens.text))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                cx.emit(PreviewEvent::Focused);
+            }),
+        )
+        .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+        .children(items);
+    fade_in(element, ("comment-thread-fade", look.generation), FadeKind::Card, look.animate)
+}
+
+/// A small outlined button of the comments card (Edit, Delete, Reopen); dimmed and inert when not `enabled`.
+fn small_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    enabled: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(theme.ui(9.))
+        .h(theme.ui(22.))
+        .flex()
+        .items_center()
+        .rounded(px(RADIUS_SMALL))
+        .border_1()
+        .border_color(rgb(theme.tokens.line))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(!enabled, |el| el.opacity(0.45))
+        .when(enabled, |el| el.cursor_pointer().hover(|style| style.bg(rgb(theme.tokens.surface))))
         .child(label)
 }
 

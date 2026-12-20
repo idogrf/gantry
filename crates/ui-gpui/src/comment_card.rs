@@ -13,7 +13,7 @@ use gpui::{
 
 use crate::assets::COMMENT_ICON;
 use crate::hover_card;
-use crate::preview_view::{PreviewEvent, PreviewView, bidi_label, now_ms, plain_card};
+use crate::preview_view::{PreviewEvent, PreviewView, bidi_label, bidi_text, now_ms, plain_card};
 use crate::theme::{FadeKind, RADIUS, RADIUS_SMALL, Theme, UI_FONT, fade_in};
 use protocol::comments::{Comment, CommentState};
 
@@ -35,7 +35,7 @@ const LINE: f32 = 24.0;
 pub(crate) const BYPASS_LINE: &str = "This session holds messages until you approve them";
 
 /// A comment being written on a passage of the active markdown file, or an open one being edited. It lives in the
-/// preview view, so it keeps its text across model updates; it closes when the active file changes.
+/// preview view, so it keeps its text across model updates and a re-send of its file; it closes when the active file's path changes.
 pub(crate) struct CommentCard {
     /// The passage it is on.
     pub anchor: Anchor,
@@ -191,6 +191,16 @@ pub(crate) fn clip_quote(quote: &str, max_chars: usize) -> String {
     clipped
 }
 
+/// One line of text for a `width` px (at UI scale `ui_scale`) slot: as it is, unless it has a right-to-left letter;
+/// such a line is drawn one character at a time (`bidi_label`), so its ellipsis is put in by hand.
+pub(crate) fn fit_rtl(line: &str, width: f32, ui_scale: f32) -> String {
+    if !line.chars().any(app_core::bidi::is_rtl_letter) {
+        return line.to_string();
+    }
+    let fits = (width / (QUOTE_CHAR * ui_scale)).max(4.0) as usize;
+    clip_quote(line, fits.saturating_sub(4))
+}
+
 /// About how wide one character of the quote is, in px at UI scale 1 (it is drawn in the small text size).
 const QUOTE_CHAR: f32 = 7.0;
 
@@ -313,15 +323,7 @@ pub(crate) fn card(
     theme: &Theme,
     cx: &mut Context<PreviewView>,
 ) -> gpui::AnyElement {
-    let quote = one_line(&card.anchor.quote);
-    // A right-to-left quote is drawn one character at a time, so its ellipsis is put in by hand.
-    let quote = if quote.chars().any(app_core::bidi::is_rtl_letter) {
-        let fits = (look.place.width / (QUOTE_CHAR * theme.ui_scale)).max(4.0) as usize;
-        clip_quote(&quote, fits.saturating_sub(4))
-    } else {
-        quote
-    };
-    let quote = format!("“{quote}”");
+    let quote = format!("“{}”", fit_rtl(&one_line(&card.anchor.quote), look.place.width, theme.ui_scale));
     let send_key = key_label(Some(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" }));
     let editing = card.editing.is_some();
     let verb = if editing { "saves" } else { "sends" };
@@ -452,6 +454,8 @@ pub(crate) struct ThreadLook {
     pub place: CardPlace,
     /// Edit, Delete and Reopen can be used (the host is connected).
     pub can_change: bool,
+    /// `window.rightToLeft`, for the comments' text and Claude's notes.
+    pub right_to_left: bool,
     /// Keys the fade-in: one per opened card.
     pub generation: u64,
     /// Fade in (`animateUi` on and the window active).
@@ -513,7 +517,7 @@ pub(crate) fn thread(
                     .child(format!("You · {}", when(comment.created_ms)))
                     .child(state_pill(comment.state, theme)),
             )
-            .child(div().whitespace_normal().child(comment.text.clone()))
+            .child(bidi_text(&comment.text, look.right_to_left))
             .when_some(note, |el, note| {
                 el.child(
                     div()
@@ -530,7 +534,7 @@ pub(crate) fn thread(
                                 .text_color(rgb(theme.tokens.muted))
                                 .child(format!("Claude · {}", when(comment.resolved_ms.unwrap_or(now)))),
                         )
-                        .child(div().whitespace_normal().child(note)),
+                        .child(bidi_text(&note, look.right_to_left)),
                 )
             })
             .when(!actions.is_empty(), |el| {
@@ -724,6 +728,15 @@ mod tests {
         assert_eq!(clip_quote("שלום עולם", 20), "שלום עולם");
         assert_eq!(clip_quote("שלום עולם", 5), "שלום…");
         assert_eq!(clip_quote("abc", 0), "…");
+    }
+
+    #[test]
+    fn only_a_right_to_left_line_is_clipped_by_hand() {
+        let long = "abc ".repeat(100);
+        assert_eq!(fit_rtl(&long, 70.0, 1.0), long, "left-to-right text keeps the shaper's ellipsis");
+        // 70 px holds 10 characters; 4 go to the quote marks and the ellipsis.
+        assert_eq!(fit_rtl(&"שלום ".repeat(10), 70.0, 1.0), "שלום …");
+        assert_eq!(fit_rtl("שלום", 70.0, 1.0), "שלום", "a short line stays whole");
     }
 
     #[test]

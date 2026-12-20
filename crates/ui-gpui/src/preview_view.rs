@@ -27,6 +27,7 @@ use gpui::{
     px, rgb, rgba, svg, uniform_list,
 };
 use preview_doc::markdown::{DocImage, ImageSrc, LinkTarget, MdDoc, RowKind};
+use preview_doc::words::{logical_words, visual_words};
 use protocol::host::HostId;
 use protocol::message::SentFile;
 
@@ -511,6 +512,9 @@ const COMMENT_BAR_ROOM: f32 = 40.0;
 /// The comments list's width in px at UI scale 1 (narrower in a narrow pane).
 const COMMENT_LIST_WIDTH: f32 = 440.0;
 
+/// About how much of a comments list row is not its text (padding, gap, state pill), in px at UI scale 1.
+const LIST_ROW_CHROME: f32 = 110.0;
+
 /// The comments card shown for a clicked highlight or margin marker.
 struct Viewing {
     /// The comments it shows, oldest first.
@@ -843,6 +847,34 @@ pub(crate) fn bidi_label(text: &str, right_to_left: bool) -> gpui::AnyElement {
     }
 }
 
+/// Wrapping text written by the user or Claude (a comment, a note) as an element: plain wrapping text unless it has a
+/// right-to-left letter, else its words in a wrapping row (reversed when the text reads right to left), each word with a
+/// non-ASCII character drawn one element per character, so right-to-left letters never reach the shaper as one run.
+/// Words are in display order with `right_to_left` on, as typed with it off; a line break starts a new row.
+pub(crate) fn bidi_text(text: &str, right_to_left: bool) -> gpui::AnyElement {
+    if !text.chars().any(app_core::bidi::is_rtl_letter) {
+        return div().whitespace_normal().child(text.to_string()).into_any_element();
+    }
+    let words = if right_to_left { visual_words(text) } else { logical_words(text) };
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .when(words.rtl, |el| el.flex_row_reverse())
+        .children(words.words.iter().map(|word| {
+            if word.chars.first().is_some_and(|(c, _)| *c == '\n') {
+                return div().w_full().h_0();
+            }
+            let el = div().flex().flex_none();
+            if word.split {
+                el.children(word.chars.iter().map(|(c, _)| div().child(c.to_string())))
+            } else {
+                el.child(word.chars.iter().map(|(c, _)| *c).collect::<String>())
+            }
+        }))
+        .into_any_element()
+}
+
 /// The settings a markdown row's height depends on besides the width.
 #[derive(Clone, Default, PartialEq)]
 struct MdLook {
@@ -943,10 +975,21 @@ impl PreviewView {
         }
     }
 
+    /// The tab id and path of the file the open comment card is on; `None` without a card.
+    pub(crate) fn card_file(&self) -> Option<(&str, &Path)> {
+        self.card.as_ref()?;
+        Some((self.model.active.as_deref()?, active_path(&self.model)?))
+    }
+
     /// Show `model`. Scroll and selection stay while the active file is the same (the selection cut to the new line
-    /// count) and start over when it changes.
+    /// count) and start over when it changes; an open comment card stays while the path is the same (a re-send).
     pub(crate) fn set_model(&mut self, model: PreviewModel, cx: &mut Context<Self>) {
         let same_file = model.active == self.model.active;
+        // A re-send or reload of the same path is a new tab id, but comments belong to the path.
+        let same_path = keeps_comments(
+            (self.model.host.as_ref(), active_path(&self.model)),
+            (model.host.as_ref(), active_path(&model)),
+        );
         if !keep_flip(self.model.active.as_deref(), model.active.as_deref()) {
             self.flipped = false;
         }
@@ -958,12 +1001,14 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
-            // A comment belongs to the file it was written on.
-            self.card = None;
             self.chip_at = None;
-            self.viewing = None;
-            self.list_open = false;
-            self.show_resolved = false;
+            // A comment belongs to the file it was written on.
+            if !same_path {
+                self.card = None;
+                self.viewing = None;
+                self.list_open = false;
+                self.show_resolved = false;
+            }
             // The PDF tab left keeps its zoom and place for when it is shown again.
             if let (Some(id), Content::Pdf { .. }) = (&self.model.active, &self.model.content) {
                 let place = self.pdf.layout.as_ref().map(|layout| place_at(layout, self.pdf.scroll_pos().1));
@@ -1603,6 +1648,8 @@ impl PreviewView {
         let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
         let label_rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
         let width = theme.ui(COMMENT_LIST_WIDTH).min(self.md_list.viewport_bounds().size.width - theme.ui(20.));
+        // The row's padding, gap and state pill come off the text's width.
+        let text_width = (f32::from(width) / theme.ui_scale - LIST_ROW_CHROME).max(0.0);
         let items = rows.into_iter().enumerate().map(|(n, row)| {
             let ListRow { state, text, quote, block, .. } = row;
             let place = match block {
@@ -1630,7 +1677,10 @@ impl PreviewView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(comment_card::one_line(&text)))
+                        .child(div().truncate().child(bidi_label(
+                            &comment_card::fit_rtl(&comment_card::one_line(&text), text_width, theme.ui_scale),
+                            label_rtl,
+                        )))
                         .child(place.text_xs().text_color(rgb(theme.tokens.muted)).truncate()),
                 )
         });
@@ -1737,6 +1787,7 @@ impl PreviewView {
             let look = ThreadLook {
                 place: comment_card::card_place(Some(viewing.at), area, theme.ui_scale),
                 can_change: !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add),
+                right_to_left: settings.window.right_to_left,
                 generation: self.view_gen,
                 animate,
             };
@@ -3253,6 +3304,29 @@ fn muted_line(text: String, theme: &Theme) -> gpui::AnyElement {
 }
 
 /// Whether the flip toggle survives a model change: a reload of the same file keeps it, another file (or none) resets.
+/// The path of the active tab's file; `None` with no active tab (or a holding pane, which has no tab row).
+fn active_path(model: &PreviewModel) -> Option<&Path> {
+    let id = model.active.as_deref()?;
+    model.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.path.as_path())
+}
+
+/// Whether the comment card, the comments card and the list stay when the active file changes from `old` to `new`
+/// (each `(host, path)`): only for the same file on the same host, such as a re-send of it, since a comment is on a
+/// path.
+pub(crate) fn keeps_comments(old: (Option<&HostId>, Option<&Path>), new: (Option<&HostId>, Option<&Path>)) -> bool {
+    old.1.is_some() && old == new
+}
+
+/// The tab to make active after file `sent` (`(id, path)`) arrived, in a pane whose comment card is open on `card`
+/// (`(id, path)` of its file; `None` = no card): the sent file, unless that would leave the file of a half-written
+/// comment; then the card's own tab, kept active by its id (the new tab stays unseen).
+pub(crate) fn tab_after_send<'a>(card: Option<(&'a str, &Path)>, sent: (&'a str, &Path)) -> &'a str {
+    match card {
+        Some((id, path)) if path != sent.1 => id,
+        _ => sent.0,
+    }
+}
+
 pub(crate) fn keep_flip(old_active: Option<&str>, new_active: Option<&str>) -> bool {
     old_active.is_some() && old_active == new_active
 }
@@ -3576,6 +3650,28 @@ mod tests {
         assert!(!keep_flip(Some("a.md"), None));
         assert!(!keep_flip(None, Some("a.md")));
         assert!(!keep_flip(None, None));
+    }
+
+    #[test]
+    fn comments_stay_on_a_resend_of_the_same_file_only() {
+        let local = HostId::local();
+        let other = HostId::named("box");
+        let plan = Path::new("/w/plan.md");
+        let notes = Path::new("/w/notes.md");
+        assert!(keeps_comments((Some(&local), Some(plan)), (Some(&local), Some(plan))), "a re-send: new id, same path");
+        assert!(!keeps_comments((Some(&local), Some(plan)), (Some(&local), Some(notes))), "another file");
+        assert!(!keeps_comments((Some(&local), Some(plan)), (Some(&other), Some(plan))), "same path, other host");
+        assert!(!keeps_comments((Some(&local), Some(plan)), (Some(&local), None)), "no file now");
+        assert!(!keeps_comments((Some(&local), None), (Some(&local), None)), "no file before or after");
+    }
+
+    #[test]
+    fn a_send_never_moves_the_pane_away_from_an_open_card() {
+        let plan = Path::new("/w/plan.md");
+        let notes = Path::new("/w/notes.md");
+        assert_eq!(tab_after_send(None, ("t2:0", notes)), "t2:0", "no card: jump to the sent file");
+        assert_eq!(tab_after_send(Some(("t1:0", plan)), ("t2:0", plan)), "t2:0", "a re-send of the card's file");
+        assert_eq!(tab_after_send(Some(("t1:0", plan)), ("t2:0", notes)), "t1:0", "another file: the card's tab stays");
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::context_menu::OpenMenu;
 use crate::pdf_renderer::{FileStatus, RendererEvent, file_key};
 use crate::preview_view::{
     Content, MAX_IMAGES_IN_VIEW, PDF_BROKEN, PDF_ENCRYPTED, PDF_WRONG_BUILD, PdfWant, PreviewEvent, PreviewModel,
-    PreviewTab, PreviewView, now_ms, same_content,
+    PreviewTab, PreviewView, now_ms, same_content, tab_after_send,
 };
 use crate::settings_store::SettingsStore;
 
@@ -1345,8 +1345,16 @@ impl WorkspaceView {
                 .and_then(|(host, id)| self.sidebar.read(cx).sessions().get(host, id))
                 .map(|info| info.sent_files.clone());
             if let Some(files) = listed {
-                if let Some(newest) = newly_sent(self.preview_known.get(leaf), &files) {
-                    saved |= self.workspace.set_preview_active(*leaf, &newest);
+                if let Some(newest) = newly_sent(self.preview_known.get(leaf), &files)
+                    && let Some(sent) = files.iter().find(|file| file.id == newest)
+                {
+                    // Never move away from a half-written comment: its tab stays, the new one stays unseen.
+                    let card = self.previews.get(leaf).and_then(|slot| {
+                        slot.view.read(cx).card_file().map(|(id, path)| (id.to_string(), path.to_path_buf()))
+                    });
+                    let card = card.as_ref().map(|(id, path)| (id.as_str(), path.as_path()));
+                    let id = tab_after_send(card, (&sent.id, &sent.path));
+                    saved |= self.workspace.set_preview_active(*leaf, id);
                 }
                 self.preview_known.insert(*leaf, files.iter().map(|file| file.id.clone()).collect::<HashSet<_>>());
             }

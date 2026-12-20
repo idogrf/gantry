@@ -5,6 +5,11 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- **Open file paths** - Ctrl+click (Cmd+click on macOS) a file path in a pane, such as `/home/me/project/report.md` or `~/notes.md:12`, to open it in a preview pane beside it. Works for SSH hosts and dev containers too.
+  - Types the preview can't show open in their default app, and a folder on this machine opens in the file manager; a short pop-up says so.
+  - A path that doesn't exist, or a folder on an SSH host or in a dev container, shows a pop-up saying it can't be opened.
+
 ## [0.17.0] - 2026-12-17
 
 **TL;DR** Pause a session to free its memory, read PDFs in the preview, mark the session you're working on, and restart a session with Claude in Chrome. Sessions waiting on a background shell now look different, and the sidebar icons are tidier. Needs a daemon restart.

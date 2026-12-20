@@ -1,5 +1,5 @@
-//! The subcommands that run on a host without a window: `--version`, `daemon`, `bridge`, `preview-mcp` and
-//! `internal-print-env`.
+//! The subcommands that run on a host without a window: `--version`, `daemon`, `bridge`, `preview-mcp`, `claude-hook`
+//! and `internal-print-env`.
 //! Shared by `gantry` and the window-less `gantryd` that the SSH wizard installs on remote hosts.
 
 use std::process::ExitCode;
@@ -18,6 +18,7 @@ pub fn dispatch(command: Option<&str>) -> Option<ExitCode> {
         Some("daemon") => Some(daemon_main()),
         Some("bridge") => Some(bridge_main()),
         Some("preview-mcp") => Some(preview_mcp_main()),
+        Some("claude-hook") => Some(claude_hook_main()),
         Some("internal-print-env") => {
             println!("{}", daemon::shell_env::print_env_json());
             Some(ExitCode::SUCCESS)
@@ -66,13 +67,43 @@ fn preview_mcp_main() -> ExitCode {
     };
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    match daemon::preview_mcp::run(stdin.lock(), stdout.lock(), &cwd, std::env::home_dir().as_deref()) {
+    // `--data <comments dir>` (written into the plugin) turns the comment tools on; an older plugin has none.
+    let mut args = std::env::args().skip(2);
+    let mut store = None;
+    while let Some(arg) = args.next() {
+        if arg == "--data" {
+            store = args.next().map(|dir| daemon::comments::CommentStore::new(dir.into()));
+        }
+    }
+    match daemon::preview_mcp::run(stdin.lock(), stdout.lock(), &cwd, std::env::home_dir().as_deref(), store.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("gantry preview-mcp: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// `gantry claude-hook session-start --data <dir>`: run by Claude Code's `SessionStart` hook to record the session's
+/// messaging socket. It never prints and always exits 0, so a hook can never disturb Claude.
+fn claude_hook_main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+    if let [event, flag, dir] = &args[..]
+        && event == "session-start"
+        && flag == "--data"
+    {
+        #[cfg(unix)]
+        let parent = std::os::unix::process::parent_id();
+        #[cfg(not(unix))]
+        let parent = 0;
+        let _ = daemon::claude_socket::session_start_hook(
+            std::path::Path::new(dir),
+            std::io::stdin().lock(),
+            |key| std::env::var(key).ok(),
+            parent,
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// Set on a daemon re-launched by `daemon_main`, so it never re-launches again.

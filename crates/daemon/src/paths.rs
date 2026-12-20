@@ -48,10 +48,15 @@ pub struct Paths {
     pub containers_file: PathBuf,
     /// Conversation search index (daemon-owned, beside the layout).
     pub search_dir: PathBuf,
+    /// Review comments on previewed files (daemon-owned, beside the layout).
+    pub comments_dir: PathBuf,
     /// Where pasted images are saved (beside the socket).
     pub paste_dir: PathBuf,
     /// The Claude Code plugin folder preview panes load (daemon-owned, beside the layout).
     pub plugin_dir: PathBuf,
+    /// Where the plugin's `SessionStart` hook records each Claude session's messaging socket (daemon-owned, beside the
+    /// layout).
+    pub sockets_dir: PathBuf,
     /// User settings, shared by every profile.
     pub settings_file: PathBuf,
     socket: SocketLocation,
@@ -112,8 +117,10 @@ impl Paths {
         let socket = SocketLocation::Pipe(format!("gantry-{profile}-{unique}"));
         let containers_file = layout_file.with_file_name("containers.json");
         let search_dir = layout_file.with_file_name("search");
+        let comments_dir = layout_file.with_file_name("comments");
         let paste_dir = runtime_dir.join("paste");
         let plugin_dir = layout_file.with_file_name("claude-plugin");
+        let sockets_dir = layout_file.with_file_name("claude-sockets");
         Paths {
             profile: profile.into(),
             lock_file: runtime_dir.join("daemon.lock"),
@@ -122,8 +129,10 @@ impl Paths {
             layout_file,
             containers_file,
             search_dir,
+            comments_dir,
             paste_dir,
             plugin_dir,
+            sockets_dir,
             settings_file,
             socket,
         }

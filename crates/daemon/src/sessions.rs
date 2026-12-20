@@ -121,6 +121,7 @@ pub fn resolve(
                 container: placed.map(|(place, _)| place),
                 claude_dir: r.claude_dir.clone(),
                 last_prompt: r.last_prompt.clone(),
+                permission_mode: r.permission_mode.clone(),
                 sent_files: sent.get(&r.id).cloned().unwrap_or_default(),
                 shell,
                 host: protocol::host::HostId::local(),
@@ -237,6 +238,7 @@ mod tests {
             container_id: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
         }
     }
 

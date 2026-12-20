@@ -116,14 +116,40 @@ pub struct Toasts {
 }
 
 impl Toast {
-    fn is_file(&self) -> bool {
-        matches!(self.kind, ToastKind::Alert(AlertKind::FileSent { .. }))
-    }
-
     fn is_notice(&self) -> bool {
         matches!(self.kind, ToastKind::Notice(_))
     }
 
+    /// The alert it shows; `None` for a notice.
+    fn alert(&self) -> Option<&AlertKind> {
+        match &self.kind {
+            ToastKind::Alert(kind) => Some(kind),
+            ToastKind::Notice(_) => None,
+        }
+    }
+}
+
+/// Whether a new `kind` joins a shown toast of `shown` kind (same session): sent files join the session's file toast,
+/// resolved comments the toast of the same file.
+fn joins(shown: &AlertKind, kind: &AlertKind) -> bool {
+    match (shown, kind) {
+        (AlertKind::FileSent { .. }, AlertKind::FileSent { .. }) => true,
+        (AlertKind::CommentsResolved { path: a, .. }, AlertKind::CommentsResolved { path: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether a new `kind` replaces a shown toast of `shown` kind (same session): a status change the session's older
+/// one, a failed send the older failure of the same file.
+fn replaces(kind: &AlertKind, shown: &AlertKind) -> bool {
+    match (kind, shown) {
+        (AlertKind::CommentSendFailed { path: a, .. }, AlertKind::CommentSendFailed { path: b, .. })
+        | (AlertKind::CommentChangeFailed { path: a, .. }, AlertKind::CommentChangeFailed { path: b, .. }) => a == b,
+        _ => kind.is_status() && shown.is_status(),
+    }
+}
+
+impl Toast {
     /// Starts or restarts the count with `left_ms`, unless something holds it.
     fn arm(&mut self, now_ms: u64, running: bool) {
         self.deadline = (running && !self.hovered && !self.leaving).then(|| now_ms + self.left_ms);
@@ -138,7 +164,9 @@ impl Toast {
 
 impl Toasts {
     /// Shows `kind` for a session. A `FileSent` joins the session's shown file toast (the files it lacks, by id, its
-    /// time restarted, now the newest); a status kind replaces the session's shown status toast; else a new toast.
+    /// time restarted, now the newest), a `CommentsResolved` the session's toast of that file (counts added); a status
+    /// kind replaces the session's shown status toast, a `CommentSendFailed` its older failure of that file; else a
+    /// new toast.
     /// The oldest go while more than [`MAX_SHOWN`] are not leaving. `running` false (window inactive) = its time
     /// starts when [`Toasts::set_running`] says so. Returns the toast's id.
     pub fn push(
@@ -153,24 +181,31 @@ impl Toasts {
         self.running = running;
         let same = |t: &Toast| !t.leaving && t.host == host && t.session == session;
         let mut joined = None;
-        if let AlertKind::FileSent { files } = &kind {
-            if let Some(at) = self.list.iter().position(|t| same(t) && t.is_file()) {
-                let mut toast = self.list.remove(at);
-                if let ToastKind::Alert(AlertKind::FileSent { files: have }) = &mut toast.kind {
+        if let Some(at) = self.list.iter().position(|t| same(t) && t.alert().is_some_and(|shown| joins(shown, &kind))) {
+            let mut toast = self.list.remove(at);
+            match (&mut toast.kind, &kind) {
+                (ToastKind::Alert(AlertKind::FileSent { files: have }), AlertKind::FileSent { files }) => {
                     for file in files {
                         if !have.iter().any(|h| h.id == file.id) {
                             have.push(file.clone());
                         }
                     }
                 }
-                toast.leaf = leaf;
-                toast.left_ms = SHOW_MS;
-                toast.arm(now_ms, running);
-                joined = Some(toast.id);
-                self.list.push(toast);
+                (
+                    ToastKind::Alert(AlertKind::CommentsResolved { count: have, .. }),
+                    AlertKind::CommentsResolved { count, .. },
+                ) => {
+                    *have += count;
+                }
+                _ => {}
             }
+            toast.leaf = leaf;
+            toast.left_ms = SHOW_MS;
+            toast.arm(now_ms, running);
+            joined = Some(toast.id);
+            self.list.push(toast);
         } else {
-            self.list.retain(|t| !(same(t) && !t.is_file() && !t.is_notice()));
+            self.list.retain(|t| !(same(t) && t.alert().is_some_and(|shown| replaces(&kind, shown))));
         }
         let id = joined.unwrap_or_else(|| {
             self.next_id += 1;
@@ -436,6 +471,48 @@ mod tests {
         push(&mut t, 1, "s", AlertKind::Finished, 10, true);
         assert_eq!(t.shown().len(), 1);
         assert_eq!(t.shown()[0].kind, ToastKind::Alert(AlertKind::Finished));
+    }
+
+    fn resolved(path: &str, count: usize) -> AlertKind {
+        AlertKind::CommentsResolved { path: path.into(), count }
+    }
+
+    fn failed(path: &str, reason: &str) -> AlertKind {
+        AlertKind::CommentSendFailed { path: path.into(), reason: reason.into() }
+    }
+
+    #[test]
+    fn comments_resolved_joins_its_file_toast() {
+        let mut t = Toasts::default();
+        let first = push(&mut t, 1, "s", resolved("/r/a.md", 1), 0, true);
+        push(&mut t, 1, "s", resolved("/r/b.md", 1), 10, true);
+        let again = push(&mut t, 1, "s", resolved("/r/a.md", 2), 2000, true);
+        assert_eq!(first, again);
+        assert_eq!(t.shown().len(), 2);
+        // The joined toast is now the newest, with the counts added and its time restarted.
+        assert_eq!(t.shown()[1].kind, ToastKind::Alert(resolved("/r/a.md", 3)));
+        assert_eq!(t.next_wake(2000), Some(4010));
+    }
+
+    #[test]
+    fn comment_toasts_and_status_toasts_leave_each_other_alone() {
+        let mut t = Toasts::default();
+        push(&mut t, 1, "s", needs(), 0, true);
+        push(&mut t, 1, "s", resolved("/r/a.md", 1), 0, true);
+        push(&mut t, 1, "s", failed("/r/a.md", "no socket"), 0, true);
+        push(&mut t, 1, "s", AlertKind::Finished, 0, true);
+        let kinds: Vec<_> = t.shown().iter().filter_map(|x| x.alert().cloned()).collect();
+        assert_eq!(kinds, [resolved("/r/a.md", 1), failed("/r/a.md", "no socket"), AlertKind::Finished]);
+    }
+
+    #[test]
+    fn a_send_failure_replaces_the_previous_one_of_its_file() {
+        let mut t = Toasts::default();
+        push(&mut t, 1, "s", failed("/r/a.md", "one"), 0, true);
+        push(&mut t, 1, "s", failed("/r/b.md", "other file"), 0, true);
+        push(&mut t, 1, "s", failed("/r/a.md", "two"), 0, true);
+        let kinds: Vec<_> = t.shown().iter().filter_map(|x| x.alert().cloned()).collect();
+        assert_eq!(kinds, [failed("/r/b.md", "other file"), failed("/r/a.md", "two")]);
     }
 
     #[test]

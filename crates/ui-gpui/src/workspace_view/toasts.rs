@@ -56,6 +56,11 @@ fn body_click(kind: &ToastKind) -> Click {
     }
 }
 
+/// Whether the card has a row of buttons: a comment pop-up has none (a click on it shows the preview).
+fn has_buttons(kind: &AlertKind) -> bool {
+    matches!(kind, AlertKind::FileSent { .. }) || kind.is_status()
+}
+
 /// Whether a following preview of the session on screen hides this alert: only a file alert is hidden by it.
 fn preview_in_view(kind: &AlertKind, following_in_view: impl FnOnce() -> bool) -> bool {
     matches!(kind, AlertKind::FileSent { .. }) && following_in_view()
@@ -81,6 +86,23 @@ impl WorkspaceView {
     pub(super) fn push_toast(&mut self, leaf: NodeId, alert: Alert, window: &Window, cx: &mut Context<Self>) {
         let now = self.now_ms();
         self.toasts.push(leaf, alert.pane.host, alert.session, alert.kind, now, window.is_window_active());
+        self.reschedule_toasts(window, cx);
+        cx.notify();
+    }
+
+    /// Shows a comment pop-up (`CommentsResolved`, `CommentSendFailed`, `CommentChangeFailed`) on preview `leaf`, for
+    /// `session` of `host`.
+    pub(super) fn push_comment_toast(
+        &mut self,
+        leaf: NodeId,
+        host: &HostId,
+        session: String,
+        kind: AlertKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.now_ms();
+        self.toasts.push(leaf, host.clone(), session, kind, now, window.is_window_active());
         self.reschedule_toasts(window, cx);
         cx.notify();
     }
@@ -211,6 +233,26 @@ impl WorkspaceView {
                     .collect(),
                 )
             }
+            AlertKind::CommentsResolved { .. }
+            | AlertKind::CommentSendFailed { .. }
+            | AlertKind::CommentChangeFailed { .. } => {
+                let (heading, body) = describe(kind, &title, None);
+                let failed = !matches!(kind, AlertKind::CommentsResolved { .. });
+                let mut lines = Vec::new();
+                if !place.is_empty() {
+                    lines.push(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.tokens.muted))
+                            .child(bidi_label(&place, rtl))
+                            .into_any_element(),
+                    );
+                }
+                lines.push(div().text_sm().child(bidi_label(&body, rtl)).into_any_element());
+                let color = if failed { theme.tokens.danger } else { theme.tone(Tone::Done).dot };
+                let dot = div().flex_none().size(theme.ui(8.)).rounded_full().bg(rgb(color));
+                return self.toast_card(toast, dot.into_any_element(), heading, lines, visible, animate, theme, cx);
+            }
             kind => {
                 let (summary, body) = describe(kind, &title, info.and_then(|info| info.last_prompt.as_deref()));
                 let summary = summary.split(" · ").next().unwrap_or_default().to_string();
@@ -281,7 +323,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         let id = toast.id;
         let is_file = matches!(toast.kind, ToastKind::Alert(AlertKind::FileSent { .. }));
-        let is_notice = matches!(toast.kind, ToastKind::Notice(_));
+        let buttons = matches!(&toast.kind, ToastKind::Alert(kind) if has_buttons(kind));
         let dragged = match &toast.kind {
             ToastKind::Alert(AlertKind::FileSent { files }) => files.last().map(|file| DraggedFile {
                 file: DropFile { host: toast.host.clone(), session: Some(toast.session.clone()), file: file.clone() },
@@ -366,7 +408,7 @@ impl WorkspaceView {
                     ),
             )
             .children(lines)
-            .when(!is_notice, |card| {
+            .when(buttons, |card| {
                 card.child(
                     div()
                         .flex()
@@ -427,6 +469,18 @@ mod tests {
         assert!(!preview_in_view(&file, || false));
         // A status alert never asks.
         assert!(!preview_in_view(&AlertKind::Finished, || panic!("not asked")));
+    }
+
+    #[test]
+    fn comment_pop_ups_have_no_buttons() {
+        assert!(has_buttons(&AlertKind::Finished));
+        assert!(has_buttons(&AlertKind::NeedsInput { reason: None }));
+        assert!(has_buttons(&AlertKind::FileSent { files: Vec::new() }));
+        assert!(!has_buttons(&AlertKind::CommentsResolved { path: "/r/a.md".into(), count: 1 }));
+        assert!(!has_buttons(&AlertKind::CommentSendFailed { path: "/r/a.md".into(), reason: "x".into() }));
+        // A comment pop-up's click shows the preview pane it was raised on.
+        let resolved = ToastKind::Alert(AlertKind::CommentsResolved { path: "/r/a.md".into(), count: 1 });
+        assert_eq!(body_click(&resolved), Click::GoToSession);
     }
 
     #[test]

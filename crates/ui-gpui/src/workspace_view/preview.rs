@@ -30,7 +30,7 @@ use crate::context_menu::OpenMenu;
 use crate::pdf_renderer::{FileStatus, RendererEvent, file_key};
 use crate::preview_view::{
     Content, MAX_IMAGES_IN_VIEW, PDF_BROKEN, PDF_ENCRYPTED, PDF_WRONG_BUILD, PdfWant, PreviewEvent, PreviewModel,
-    PreviewTab, PreviewView, now_ms, same_content,
+    PreviewTab, PreviewView, now_ms, same_content, tab_after_send,
 };
 use crate::settings_store::SettingsStore;
 
@@ -45,7 +45,7 @@ fn closed_label(files: &[SentFile]) -> String {
 /// What to send each host's daemon with `WatchSentFiles`: the hosts (among `connected`) whose wanted session list
 /// differs from the one `sent` last, with the new list (empty when the host lost its last preview). A `fresh` host
 /// (its session list just arrived, so possibly a daemon that still watches old sessions) always gets its list.
-fn watch_changes(
+pub(super) fn watch_changes(
     want: &BTreeMap<HostId, Vec<String>>,
     sent: &HashMap<HostId, Vec<String>>,
     fresh: &HashSet<HostId>,
@@ -89,6 +89,7 @@ fn same_model(a: &PreviewModel, b: &PreviewModel) -> bool {
         && a.images.len() == b.images.len()
         && a.images.iter().all(|(path, x)| b.images.get(path).is_some_and(|y| same_content(x, y)))
         && a.closed == b.closed
+        && (&a.comments, &a.send_block, a.bypass) == (&b.comments, &b.send_block, b.bypass)
         && a.tabs.len() == b.tabs.len()
         && a.tabs.iter().zip(&b.tabs).all(|(x, y)| {
             (&x.id, &x.name, &x.path, &x.caption, x.unseen, x.sent_ms)
@@ -566,6 +567,7 @@ impl WorkspaceView {
         self.mark_previews_seen(window, cx);
         self.ask_previews(window, cx);
         self.pdf_refresh(cx);
+        self.sync_comment_watch(cx);
     }
 
     /// The task that hands each helper message to the renderer as it arrives (all that are waiting at once), then
@@ -1056,7 +1058,7 @@ impl WorkspaceView {
     }
 
     /// The file preview `leaf` shows, as its key and sent-file id.
-    fn active_file(&self, leaf: NodeId, cx: &App) -> Option<(FileKey, String)> {
+    pub(super) fn active_file(&self, leaf: NodeId, cx: &App) -> Option<(FileKey, String)> {
         let host = self.workspace.leaves.get(&leaf)?.host.clone();
         let file = self.workspace.preview_active(leaf, self.sidebar.read(cx).sessions())?;
         Some((FileKey { host, path: file.path.clone() }, file.id.clone()))
@@ -1417,6 +1419,9 @@ impl WorkspaceView {
             can_open,
             pdf_pages,
             pdf_failed,
+            comments: self.file_comments(leaf, cx).cloned(),
+            send_block: self.comment_send_target(leaf, cx).err(),
+            bypass: self.comment_bypass(leaf, cx),
         }
     }
 
@@ -1443,8 +1448,16 @@ impl WorkspaceView {
                 .and_then(|(host, id)| self.sidebar.read(cx).sessions().get(host, id))
                 .map(|info| info.sent_files.clone());
             if let Some(files) = listed {
-                if let Some(newest) = newly_sent(self.preview_known.get(leaf), &files) {
-                    saved |= self.workspace.set_preview_active(*leaf, &newest);
+                if let Some(newest) = newly_sent(self.preview_known.get(leaf), &files)
+                    && let Some(sent) = files.iter().find(|file| file.id == newest)
+                {
+                    // Never move away from a half-written comment: its tab stays, the new one stays unseen.
+                    let card = self.previews.get(leaf).and_then(|slot| {
+                        slot.view.read(cx).card_file().map(|(id, path)| (id.to_string(), path.to_path_buf()))
+                    });
+                    let card = card.as_ref().map(|(id, path)| (id.as_str(), path.as_path()));
+                    let id = tab_after_send(card, (&sent.id, &sent.path));
+                    saved |= self.workspace.set_preview_active(*leaf, id);
                 }
                 self.preview_known.insert(*leaf, files.iter().map(|file| file.id.clone()).collect::<HashSet<_>>());
             }
@@ -1464,6 +1477,7 @@ impl WorkspaceView {
     fn push_preview_models(&mut self, cx: &mut Context<Self>) -> bool {
         let rows_changed = self.push_models(cx);
         self.pdf_refresh(cx);
+        self.sync_comment_watch(cx);
         rows_changed
     }
 
@@ -1509,8 +1523,9 @@ impl WorkspaceView {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_file_counts(counts, badge, cx));
     }
 
-    /// Send each connected host the sessions its preview panes follow, when that list changed.
-    pub(super) fn sync_watch(&mut self, _cx: &mut Context<Self>) {
+    /// Send each connected host the sessions its preview panes follow, and the markdown files on screen whose comments
+    /// it watches, when those lists changed.
+    pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let connected: Vec<HostId> =
             self.hosts.iter().filter(|(_, conn)| conn.connected).map(|(host, _)| host.clone()).collect();
         let changes =
@@ -1526,6 +1541,7 @@ impl WorkspaceView {
                 self.watch_sent.insert(host, sessions);
             }
         }
+        self.sync_comment_watch(cx);
     }
 
     /// Follow a click on a link of preview `leaf`'s markdown document: a web address opens in the browser and a file
@@ -1602,6 +1618,14 @@ impl WorkspaceView {
             PreviewEvent::PdfInView => {
                 self.push_preview_models(cx);
             }
+            PreviewEvent::AddComment { anchor, text, send } => {
+                self.add_comment(leaf, anchor.clone(), text.clone(), *send, window, cx)
+            }
+            PreviewEvent::EditComment { id, text } => self.edit_comment(leaf, id, text, cx),
+            PreviewEvent::DeleteComment(id) => self.delete_comment(leaf, id, cx),
+            PreviewEvent::ReopenComment(id) => self.reopen_comment(leaf, id, cx),
+            PreviewEvent::DeleteAllComments => self.confirm_delete_all(leaf, window, cx),
+            PreviewEvent::SendComments => self.send_comments(leaf, window, cx),
         }
     }
 }
@@ -1715,6 +1739,9 @@ mod tests {
             can_open: false,
             pdf_pages: HashMap::new(),
             pdf_failed: HashSet::new(),
+            comments: None,
+            send_block: None,
+            bypass: false,
         }
     }
 

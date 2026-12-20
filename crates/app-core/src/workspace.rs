@@ -3320,6 +3320,7 @@ mod tests {
             container: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
             host: protocol::host::HostId::local(),
         }
     }
@@ -3440,6 +3441,7 @@ mod tests {
         ws.pane_started(sh, 2, "/r".into());
         let with = |pane, prompt: Option<&str>| SessionInfo {
             last_prompt: prompt.map(Into::into),
+            permission_mode: None,
             host: protocol::host::HostId::local(),
             ..session_info("a", SessionState::Managed { pane })
         };

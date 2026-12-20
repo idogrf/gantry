@@ -32,6 +32,8 @@ async fn start_server(idle_timeout: Duration) -> Harness {
         docker: None,
         paste_dir: Some(paths.paste_dir.clone()),
         plugin_dir: None,
+        comments_dir: paths.comments_dir.clone(),
+        sockets_dir: paths.sockets_dir.clone(),
     };
     let server = tokio::spawn(serve(listener, options));
     Harness { paths, server, _dir: dir }
@@ -365,6 +367,8 @@ async fn start_search_server(claude: &std::path::Path, data: &std::path::Path) -
         search_dir: Some(data.join("search")),
         paste_dir: None,
         plugin_dir: None,
+        comments_dir: paths.comments_dir.clone(),
+        sockets_dir: paths.sockets_dir.clone(),
     };
     let server = tokio::spawn(serve(listener, options));
     Harness { paths, server, _dir: dir }
@@ -491,6 +495,8 @@ async fn image_paste_is_off_without_a_paste_dir() {
         docker: None,
         paste_dir: None,
         plugin_dir: None,
+        comments_dir: paths.comments_dir.clone(),
+        sockets_dir: paths.sockets_dir.clone(),
     };
     let _server = tokio::spawn(serve(listener, options));
     assert!(!welcome_paste_image(&paths).await);
@@ -521,6 +527,8 @@ async fn start_plugin_server_indexing(
         docker: None,
         paste_dir: None,
         plugin_dir: Some(plugin_dir.to_path_buf()),
+        comments_dir: paths.comments_dir.clone(),
+        sockets_dir: paths.sockets_dir.clone(),
     };
     let server = tokio::spawn(serve(listener, options));
     Harness { paths, server, _dir: dir }
@@ -703,4 +711,274 @@ async fn read_file_answers_with_the_request_id() {
             break;
         }
     }
+}
+
+fn new_comment(text: &str) -> protocol::comments::NewComment {
+    protocol::comments::NewComment {
+        quote: "the quote".into(),
+        before: String::new(),
+        after: String::new(),
+        block: 0,
+        text: text.into(),
+    }
+}
+
+impl TestClient {
+    /// The next `Comments` for `path` whose comments satisfy `check`.
+    async fn comments_until(
+        &mut self,
+        path: &str,
+        check: impl Fn(&[protocol::comments::Comment]) -> bool,
+    ) -> Vec<protocol::comments::Comment> {
+        loop {
+            if let DaemonMessage::Comments { path: got, comments } = self.control().await
+                && got == path
+                && check(&comments)
+            {
+                return comments;
+            }
+        }
+    }
+
+    /// The next `CommentSendFailed`'s reason.
+    async fn send_failure(&mut self) -> String {
+        loop {
+            match self.control().await {
+                DaemonMessage::CommentSendFailed { reason, .. } => return reason,
+                DaemonMessage::Comments { comments, .. } => {
+                    assert!(comments.iter().all(|c| c.state == protocol::comments::CommentState::Open))
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn add_then_watch_pushes_comments() {
+    let h = start_server(Duration::from_secs(10)).await;
+    let mut c = TestClient::connect(&h.paths).await;
+    let path = "/w/plan.md".to_string();
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment("why?"), send_to: None }).await;
+    let added = c.comments_until(&path, |comments| comments.len() == 1).await;
+    assert_eq!((added[0].text.as_str(), added[0].state), ("why?", protocol::comments::CommentState::Open));
+    c.send(&ClientMessage::WatchComments { paths: vec![path.clone()] }).await;
+    assert_eq!(c.comments_until(&path, |_| true).await, added);
+}
+
+#[tokio::test]
+async fn mcp_resolve_reaches_the_gui_within_two_ticks() {
+    let h = start_server(Duration::from_secs(10)).await;
+    let mut c = TestClient::connect(&h.paths).await;
+    let path = "/w/plan.md".to_string();
+    c.send(&ClientMessage::WatchComments { paths: vec![path.clone()] }).await;
+    assert!(c.comments_until(&path, |_| true).await.is_empty());
+    // Claude's tools write through their own store on the same folder.
+    let store = daemon::comments::CommentStore::new(h.paths.comments_dir.clone());
+    let added = store.add(std::path::Path::new(&path), new_comment("why?"), 1).unwrap();
+    store.resolve(std::path::Path::new(&path), &added.id, "done", 2).unwrap();
+    let start = std::time::Instant::now();
+    let comments = c
+        .comments_until(&path, |comments| {
+            comments.iter().any(|comment| comment.state == protocol::comments::CommentState::Resolved)
+        })
+        .await;
+    assert!(start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
+    assert_eq!(comments[0].note.as_deref(), Some("done"));
+}
+
+/// A fake Claude (Unix shell script) running session `s1`: it writes its pid file into `config` and, when `socket` is
+/// given, the hook's record of that messaging socket into `sockets`, then stays alive.
+fn fake_session_claude(
+    dir: &std::path::Path,
+    config: &std::path::Path,
+    sockets: &std::path::Path,
+    socket: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("claude");
+    let record = socket.map_or(String::new(), |socket| {
+        format!(
+            "mkdir -p '{s}'\nprintf '{{\"socket\":\"{}\",\"token\":null,\"pid\":%s}}' $$ > '{s}/s1.json'\n",
+            socket.display(),
+            s = sockets.display()
+        )
+    });
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '2.1.332 (Claude Code)\\n'\n  exit 0\nfi\n\
+         mkdir -p '{c}/sessions'\n{record}\
+         printf '{{\"pid\":%s,\"sessionId\":\"s1\",\"cwd\":\"%s\",\"status\":\"idle\"}}' $$ \"$PWD\" > '{c}/sessions/'$$.json\n\
+         sleep 30\n",
+        c = config.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// A daemon indexing `<tmp>/config`, with a pane running the fake Claude of session `s1` (`preview` = started with
+/// the plugin), once the index sees it running in that pane.
+async fn running_session(
+    tmp: &std::path::Path,
+    preview: bool,
+    socket: Option<&std::path::Path>,
+) -> (Harness, TestClient) {
+    let (config, work) = (tmp.join("config"), tmp.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(config.join("projects/-work")).unwrap();
+    let first = serde_json::json!({"type": "user", "cwd": work, "message": {"content": "hello"}});
+    std::fs::write(config.join("projects/-work/s1.jsonl"), format!("{first}\n")).unwrap();
+    let h = start_plugin_server_indexing(std::env::vars().collect(), &tmp.join("plugin"), Some(config.clone())).await;
+    let script = fake_session_claude(tmp, &config, &h.paths.sockets_dir, socket);
+    let mut c = TestClient::connect(&h.paths).await;
+    let mut request = claude_request(&script, preview);
+    request.args = vec!["--session-id".into(), "s1".into()];
+    request.cwd = work;
+    let (pane, _) = c.spawn_request(request).await;
+    c.send(&ClientMessage::ListPanes).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "the session never ran in its pane");
+        let sessions = match c.control().await {
+            DaemonMessage::Sessions { sessions } => sessions,
+            DaemonMessage::SessionsChanged { upserted, .. } => upserted,
+            _ => continue,
+        };
+        if sessions.iter().any(|s| s.id == "s1" && s.state == SessionState::Managed { pane } && s.status.is_some()) {
+            return (h, c);
+        }
+    }
+}
+
+/// A messaging socket that collects what one connection writes. A plain thread, so a test that fails before the
+/// daemon connects does not wait for it.
+fn listen(path: &std::path::Path) -> tokio::sync::oneshot::Receiver<String> {
+    use std::io::Read;
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let _ = tx.send(text);
+    });
+    rx
+}
+
+#[tokio::test]
+async fn send_to_ended_session_fails_and_stays_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    std::fs::create_dir_all(config.join("projects/-work")).unwrap();
+    let first = serde_json::json!({"type": "user", "cwd": "/work", "message": {"content": "hello"}});
+    std::fs::write(config.join("projects/-work/s1.jsonl"), format!("{first}\n")).unwrap();
+    let h = start_plugin_server_indexing(std::env::vars().collect(), &tmp.path().join("plugin"), Some(config)).await;
+    let mut c = TestClient::connect(&h.paths).await;
+    c.send(&ClientMessage::ListPanes).await;
+    loop {
+        if let DaemonMessage::Sessions { sessions } = c.control().await
+            && sessions.iter().any(|s| s.id == "s1")
+        {
+            break;
+        }
+    }
+    let path = "/w/plan.md".to_string();
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment("why?"), send_to: None }).await;
+    c.comments_until(&path, |comments| comments.len() == 1).await;
+    c.send(&ClientMessage::SendComments { path: path.clone(), session: "s1".into() }).await;
+    assert_eq!(c.send_failure().await, "This session isn't running");
+    let store = daemon::comments::CommentStore::new(h.paths.comments_dir.clone());
+    let comments = store.load(std::path::Path::new(&path)).unwrap();
+    assert_eq!(comments[0].state, protocol::comments::CommentState::Open);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn send_to_pane_without_plugin_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cc.sock");
+    let (_h, mut c) = running_session(tmp.path(), false, Some(&socket)).await;
+    let path = "/w/plan.md".to_string();
+    c.send(&ClientMessage::AddComment { path, comment: new_comment("why?"), send_to: Some("s1".into()) }).await;
+    assert_eq!(c.send_failure().await, "This session can't receive comments");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn send_marks_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cc.sock");
+    let received = listen(&socket);
+    let (_h, mut c) = running_session(tmp.path(), true, Some(&socket)).await;
+    let path = "/w/plan.md".to_string();
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment("first"), send_to: None }).await;
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment("second"), send_to: None }).await;
+    c.comments_until(&path, |comments| comments.len() == 2).await;
+    c.send(&ClientMessage::SendComments { path: path.clone(), session: "s1".into() }).await;
+    let comments = c
+        .comments_until(&path, |comments| {
+            comments.iter().all(|comment| comment.state == protocol::comments::CommentState::Sent)
+        })
+        .await;
+    assert!(comments.iter().all(|comment| comment.session.as_deref() == Some("s1")), "{comments:?}");
+    let text = timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
+    assert!(text.contains("[Gantry review] 2 comments on /w/plan.md"), "{text}");
+    assert!(text.contains("first") && text.contains("second"), "{text}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_delete_waits_for_the_send_in_flight() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cc.sock");
+    // A Claude that accepts, says so, and reads only a second later: a message larger than the socket's buffer keeps
+    // the send in flight until then.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = accepted_tx.send(());
+        std::thread::sleep(Duration::from_secs(1));
+        let mut text = String::new();
+        let _ = stream.read_to_string(&mut text);
+    });
+    let (_h, mut c) = running_session(tmp.path(), true, Some(&socket)).await;
+    let path = "/w/plan.md".to_string();
+    let long = "x".repeat(512 * 1024);
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment(&long), send_to: None }).await;
+    c.comments_until(&path, |comments| comments.len() == 1).await;
+    c.send(&ClientMessage::SendComments { path: path.clone(), session: "s1".into() }).await;
+    timeout(Duration::from_secs(5), accepted).await.unwrap().unwrap();
+    c.send(&ClientMessage::DeleteComment { path: path.clone(), id: "c1".into() }).await;
+    // The delete runs after the send marked the comment sent, so it is refused and Claude's copy stays valid.
+    let comments = timeout(
+        Duration::from_secs(5),
+        c.comments_until(&path, |comments| {
+            comments.len() == 1 && comments[0].state == protocol::comments::CommentState::Sent
+        }),
+    )
+    .await
+    .expect("the delete ran during the send");
+    assert_eq!(comments[0].id, "c1");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn add_with_send_to_sends_in_one_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cc.sock");
+    let received = listen(&socket);
+    let (_h, mut c) = running_session(tmp.path(), true, Some(&socket)).await;
+    let path = "/w/plan.md".to_string();
+    c.send(&ClientMessage::AddComment { path: path.clone(), comment: new_comment("why?"), send_to: Some("s1".into()) })
+        .await;
+    let comments = c
+        .comments_until(&path, |comments| {
+            comments.len() == 1 && comments[0].state == protocol::comments::CommentState::Sent
+        })
+        .await;
+    assert_eq!(comments[0].session.as_deref(), Some("s1"));
+    let text = timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
+    assert!(text.contains("[Gantry review] 1 comment on /w/plan.md"), "{text}");
 }

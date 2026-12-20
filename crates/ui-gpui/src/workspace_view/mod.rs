@@ -91,6 +91,7 @@ mod workspace_actions {
 use workspace_actions::*;
 
 mod actions;
+mod comments;
 mod events;
 mod git;
 mod hosts;
@@ -141,6 +142,8 @@ pub(super) enum DialogAction {
     RenameSession { leaf: NodeId, name: String },
     /// Pause the Claude pane `leaf`: 1 marks it paused and stops its process.
     Pause { leaf: NodeId },
+    /// Delete comments `ids` of preview `leaf`'s active file: 1 deletes them.
+    DeleteComments { leaf: NodeId, ids: Vec<String> },
     /// Restart the Claude pane `leaf` with Chrome (`on`) or without: 0 sets it for the session and restarts the pane.
     ChromeRestart { leaf: NodeId, on: bool },
     /// A notice: nothing to do with the answer.
@@ -361,6 +364,12 @@ pub struct WorkspaceView {
     watch_sent: HashMap<HostId, Vec<String>>,
     /// Hosts whose session list just arrived: their daemon is told what to watch again, even an empty list.
     watch_fresh: HashSet<HostId>,
+    /// The comments of each markdown file on screen, by host and path, as its daemon last sent them.
+    comments: HashMap<(HostId, String), app_core::comments::FileComments>,
+    /// The files last sent to each host's daemon with `WatchComments`.
+    comments_watched: HashMap<HostId, Vec<String>>,
+    /// Hosts whose daemon is told which files' comments to watch again, even an empty list (as `watch_fresh`).
+    comments_fresh: HashSet<HostId>,
     /// The bookkeeping and byte cache of the preview files' reads.
     reads: app_core::preview_reads::Reads,
     /// Each shown file's decoded content (an image decoded, a text parsed), made once per reply that changed it.
@@ -717,6 +726,9 @@ impl WorkspaceView {
             preview_undo: HashMap::new(),
             watch_sent: HashMap::new(),
             watch_fresh: HashSet::new(),
+            comments: HashMap::new(),
+            comments_watched: HashMap::new(),
+            comments_fresh: HashSet::new(),
             preview_rows: HashMap::new(),
             pdf: crate::pdf_renderer::PdfRenderers::new(crate::pdf_renderer::HelperCommand::current()),
             pdf_latest: HashMap::new(),

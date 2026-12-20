@@ -9,12 +9,12 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use claude_index::sent_files::TOOL_NAME;
+use serde_json::json;
 
 /// The full name of the tool that lists a file's review comments.
 const TOOL_LIST_COMMENTS: &str = "mcp__plugin_gantry_preview__list_comments";
 /// The full name of the tool that resolves a review comment.
 const TOOL_RESOLVE_COMMENT: &str = "mcp__plugin_gantry_preview__resolve_comment";
-use serde_json::json;
 
 /// Added to the system prompt of a preview Claude pane.
 pub const INSTRUCTION: &str = "This session runs inside Gantry, a terminal app with a preview pane beside this terminal. You have a tool, mcp__plugin_gantry_preview__show_in_preview (input: {\"paths\": [\"<path>\", ...], \"caption\": \"<optional>\"}), that shows files to the user in that pane. Call it, without being asked, once a file meant for the user to look at is complete: after writing a plan, spec, design note, report or other document for the user to read; after making a screenshot, chart, diagram or other image. Do not call it for source files you edit as part of a task, or for scratch files. When the user sends review comments from Gantry, address each one, then call resolve_comment with its id and a one-line note of what you did.";

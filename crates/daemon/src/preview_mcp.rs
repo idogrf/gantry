@@ -239,9 +239,9 @@ fn resolve_comment(arguments: &Value, cwd: &Path, home: Option<&Path>, store: Op
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
     match store.resolve(&path, id, note, now_ms) {
         Ok(comment) => tool_result(&format!("Resolved {}.", comment.id), false),
-        Err(CommentError::NoSuchComment) => tool_result(&format!("no comment {id} on {}", path.display()), true),
-        Err(CommentError::NotOpen) => tool_result(&format!("comment {id} cannot be resolved"), true),
         Err(CommentError::Io(err)) => tool_result(&format!("could not save the comment: {err}"), true),
+        // `resolve` never answers `NotOpen`; the only other failure is an unknown id.
+        Err(_) => tool_result(&format!("no comment {id} on {}", path.display()), true),
     }
 }
 
@@ -443,13 +443,26 @@ mod tests {
     }
 
     #[test]
-    fn relative_path_resolves_against_cwd() {
+    fn relative_and_home_paths_reach_the_comments_added_by_absolute_path() {
         let env = env();
         let (_dir, store) = store();
-        add(&store, &env.cwd.path().join("a.md"), "one");
-        let response = call_tool(&env, "list_comments", json!({"path": "a.md"}), Some(&store));
-        assert!(text(&response).starts_with("c1 [open]"));
-        let response = call_tool(&env, "list_comments", json!({"path": "~/x.md"}), Some(&store));
+        // The GUI adds by absolute path; Claude names the same file three ways.
+        add(&store, &env.cwd.path().join("a.md"), "in cwd");
+        add(&store, &env.home.path().join("x.md"), "in home");
+        for (given, expected) in [("a.md", "in cwd"), ("~/x.md", "in home")] {
+            let response = call_tool(&env, "list_comments", json!({"path": given}), Some(&store));
+            assert_eq!(text(&response), format!("c1 [open] on \"the quote\"\n{expected}"), "{given}");
+        }
+        let absolute = env.cwd.path().join("a.md");
+        let response = call_tool(&env, "list_comments", json!({"path": absolute.to_str().unwrap()}), Some(&store));
+        assert!(text(&response).ends_with("in cwd"));
+        for (given, file) in [("a.md", env.cwd.path().join("a.md")), ("~/x.md", env.home.path().join("x.md"))] {
+            let arguments = json!({"path": given, "id": "c1", "note": "done"});
+            let response = call_tool(&env, "resolve_comment", arguments, Some(&store));
+            assert!(!is_error(&response), "{given}");
+            assert_eq!(store.load(&file).unwrap()[0].note.as_deref(), Some("done"), "{given}");
+        }
+        let response = call_tool(&env, "list_comments", json!({"path": "~/other.md"}), Some(&store));
         assert_eq!(text(&response), "No comments.");
     }
 

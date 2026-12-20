@@ -294,15 +294,4 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), 100);
     }
-
-    #[test]
-    fn tilde_and_absolute_share_a_file() {
-        let (_dir, store) = store();
-        // The caller resolves `~` first, so the same resolved path always maps to the same file.
-        assert_eq!(store.file_for(Path::new("/home/u/a.md")), store.file_for(Path::new("/home/u/a.md")));
-        assert_ne!(store.file_for(Path::new("/home/u/a.md")), store.file_for(Path::new("/home/u/b.md")));
-        let name = store.file_for(Path::new("/home/u/a.md"));
-        let name = name.file_name().unwrap().to_str().unwrap();
-        assert_eq!(name.len(), 16 + ".json".len());
-    }
 }

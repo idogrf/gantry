@@ -75,10 +75,13 @@ async fn real_claude_resolves_a_comment() {
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut pane = None;
     let mut sent = false;
+    // The GUI enables Send only once the session list shows the session running (its pid file indexed); the hook's
+    // record can come first.
+    let mut running = false;
     let mut nudged = Instant::now();
     while Instant::now() < deadline {
         // Until the session's hook wrote its socket record, Enter now and then accepts a folder trust question.
-        if !sent && record.exists() {
+        if !sent && running && record.exists() {
             let comment = NewComment {
                 quote: "the creator approves them on a card".into(),
                 before: "Approvals wait until ".into(),
@@ -101,6 +104,9 @@ async fn real_claude_resolves_a_comment() {
         match message {
             DaemonMessage::SpawnFailed { error, .. } => panic!("spawn failed: {error}"),
             DaemonMessage::Spawned { pane: id, .. } => pane = Some(id),
+            DaemonMessage::Sessions { sessions: list } | DaemonMessage::SessionsChanged { upserted: list, .. } => {
+                running |= list.iter().any(|info| info.id == session && info.status.is_some());
+            }
             DaemonMessage::CommentSendFailed { reason, .. } => panic!("send failed: {reason}"),
             DaemonMessage::Comments { comments, .. } => {
                 println!("comments: {comments:?}");
@@ -115,5 +121,8 @@ async fn real_claude_resolves_a_comment() {
             _ => {}
         }
     }
-    panic!("no resolved comment within 180 s (session {session}, sent {sent}, record {})", record.display());
+    panic!(
+        "no resolved comment within 180 s (session {session}, running {running}, sent {sent}, record {})",
+        record.display()
+    );
 }

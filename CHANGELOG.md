@@ -14,6 +14,9 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - The bar's count opens a list of the file's comments: a row scrolls to its passage and opens it; Delete all removes the open and resolved ones.
   - A pop-up says when Claude resolved comments, or when a send or change failed.
 
+### Fixed
+- **Hebrew in markdown previews** - A line where Hebrew and English or punctuation meet inside one word, such as `("שמרתי", "בדקתי")`, no longer shows its words jumbled together.
+
 ## [0.17.0] - 2026-12-17
 
 **TL;DR** Pause a session to free its memory, read PDFs in the preview, mark the session you're working on, and restart a session with Claude in Chrome. Sessions waiting on a background shell now look different, and the sidebar icons are tidier. Needs a daemon restart.

@@ -14,7 +14,9 @@ use app_core::preview::{
 use app_core::preview_reads::{FileKey, POLL, Shown};
 use app_core::session_tree::{age, session_title};
 use app_core::split_tree::{Axis, NodeId};
-use app_core::workspace::PreviewPlace;
+use app_core::toasts::Notice;
+use app_core::url::{container_path, local_path};
+use app_core::workspace::{DropFile, PreviewPlace};
 use gpui::{App, AppContext, ClipboardItem, Context, Task, Window};
 use preview_doc::highlight::highlight_file;
 use preview_doc::markdown::{self, LinkTarget, MAX_MARKDOWN_BYTES};
@@ -344,6 +346,28 @@ fn gone(local: bool, exists: bool, content: &Content) -> bool {
 /// pixel cap (`TooLarge(None)`) is small enough to send and the viewer is the way to see it.
 fn can_open(local: bool, connected: bool, exists: bool, content: &Content) -> bool {
     !gone(local, exists, content) && (local || (connected && !matches!(content, Content::TooLarge(Some(_)))))
+}
+
+/// What to do with a path Ctrl/Cmd+clicked in an SSH pane, from its host's `ReadFile` answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteOutcome {
+    /// It is a file (sent, or too large to send): open it held.
+    Open,
+    /// No such file.
+    NotFound,
+    /// A folder (or another non-file): it cannot be opened from here.
+    Folder,
+    /// It could not be read for another reason: nothing.
+    Nothing,
+}
+
+fn remote_outcome(shown: Option<&Shown>) -> RemoteOutcome {
+    match shown {
+        Some(Shown::Bytes { .. } | Shown::TooLarge { .. }) => RemoteOutcome::Open,
+        Some(Shown::Missing) => RemoteOutcome::NotFound,
+        Some(Shown::Failed { reason }) if reason == protocol::message::NOT_A_FILE => RemoteOutcome::Folder,
+        Some(Shown::Failed { .. }) | None => RemoteOutcome::Nothing,
+    }
 }
 
 /// Whether a file's decoded content must be made again from the byte cache: nothing decoded and no parse under way,
@@ -769,6 +793,22 @@ impl WorkspaceView {
                 Self::open_copy(&key, &id, data, cx);
             }
         }
+        let checked: Vec<FileKey> =
+            self.open_path_after_read.keys().filter(|key| !self.reads.in_flight(key)).cloned().collect();
+        for key in checked {
+            let Some(leaf) = self.open_path_after_read.remove(&key) else { continue };
+            let written = key.path.to_string_lossy().into_owned();
+            let notice = match remote_outcome(self.reads.shown(&key)) {
+                RemoteOutcome::Open => {
+                    self.show_held(leaf, key.host, key.path, window, cx);
+                    continue;
+                }
+                RemoteOutcome::NotFound => Notice::not_found(&written, Some(key.host.name())),
+                RemoteOutcome::Folder => Notice::folder_elsewhere(&written, Some(key.host.name())),
+                RemoteOutcome::Nothing => continue,
+            };
+            self.push_notice(leaf, key.host, notice, window, cx);
+        }
         if changed.is_some() {
             self.push_preview_models(cx);
             cx.notify();
@@ -939,6 +979,69 @@ impl WorkspaceView {
         self.parse_gen.retain(|key, _| &key.host != host);
         self.parse_queued.retain(|key, _| &key.host != host);
         self.open_after_read.retain(|key, _| &key.host != host);
+        self.open_path_after_read.retain(|key, _| &key.host != host);
+    }
+
+    /// A path Ctrl/Cmd+clicked in pane `leaf`, as written there. On an SSH host it is asked about first and a file
+    /// opens held. Here (a dev container's path mapped through its session's folder): a file the preview shows opens
+    /// held, any other file in the system's app, a folder in the file manager unless it is a container's. A notice
+    /// says what opened outside Gantry, what does not exist and which folder cannot be opened.
+    pub(super) fn open_path(&mut self, leaf: NodeId, written: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.workspace.leaves.get(&leaf) else { return };
+        let host = entry.host.clone();
+        if !host.is_local() {
+            let key = FileKey { host, path: PathBuf::from(written) };
+            if let Some((request, known)) = self.reads.request_now(&key, Instant::now()) {
+                self.send_read(&key, request, known);
+            }
+            self.open_path_after_read.insert(key, leaf);
+            return;
+        }
+        let container = entry.launch.container.is_some();
+        let path = if container {
+            let sessions = self.sidebar.read(cx).sessions();
+            let info = entry.session.as_deref().and_then(|id| sessions.get(&host, id));
+            info.and_then(|info| container_path(written, &info.container.as_ref()?.path, &info.cwd))
+        } else {
+            local_path(written, std::env::home_dir().as_deref())
+        };
+        let Some(path) = path else { return };
+        let notice = if path.is_dir() {
+            if container {
+                Notice::folder_elsewhere(written, None)
+            } else {
+                cx.open_with_system(&path);
+                Notice::opened_folder(&path)
+            }
+        } else if path.is_file() {
+            if !matches!(kind_of(&path), FileKind::NotPreviewed | FileKind::Html) {
+                self.show_held(leaf, host, path, window, cx);
+                return;
+            }
+            cx.open_with_system(&path);
+            Notice::opened_file(&path)
+        } else if !path.exists() {
+            Notice::not_found(written, None)
+        } else {
+            return;
+        };
+        self.push_notice(leaf, host, notice, window, cx);
+    }
+
+    /// Show `path` on `host` in a holding pane beside pane `leaf` (`Workspace::open_held`).
+    fn show_held(&mut self, leaf: NodeId, host: HostId, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let id = format!("path:{}", path.display());
+        let file = SentFile { id, path, sent_ms: now_ms(), caption: None, backlog: false };
+        let file = DropFile { host, session: None, file };
+        let Some(shown) = self.workspace.open_held(&file, leaf, self.sidebar.read(cx).sessions()) else { return };
+        if !self.previews.contains_key(&shown) {
+            self.add_preview(shown, window, cx);
+        }
+        self.update_previews(cx);
+        self.previews_in_view(window, cx);
+        self.focus_current(window, cx);
+        self.save(cx);
+        cx.notify();
     }
 
     /// Write a remote file's bytes to a temporary copy and open that in the system viewer.
@@ -1546,6 +1649,19 @@ mod tests {
 
     fn file(path: &str) -> SentFile {
         SentFile { id: path.into(), path: PathBuf::from(path), sent_ms: 0, caption: None, backlog: false }
+    }
+
+    #[test]
+    fn a_clicked_remote_path_follows_its_hosts_answer() {
+        let bytes = Shown::Bytes { data: Arc::from(&b"x"[..]), mtime_ms: 1 };
+        assert_eq!(remote_outcome(Some(&bytes)), RemoteOutcome::Open);
+        assert_eq!(remote_outcome(Some(&Shown::TooLarge { size: 1 << 30 })), RemoteOutcome::Open);
+        assert_eq!(remote_outcome(Some(&Shown::Missing)), RemoteOutcome::NotFound);
+        let folder = Shown::Failed { reason: protocol::message::NOT_A_FILE.into() };
+        assert_eq!(remote_outcome(Some(&folder)), RemoteOutcome::Folder);
+        let denied = Shown::Failed { reason: "permission denied".into() };
+        assert_eq!(remote_outcome(Some(&denied)), RemoteOutcome::Nothing);
+        assert_eq!(remote_outcome(None), RemoteOutcome::Nothing);
     }
 
     #[test]

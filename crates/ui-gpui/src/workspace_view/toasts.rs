@@ -7,17 +7,16 @@ use app_core::attention::{Alert, AlertKind, describe, file_sent_heading};
 use app_core::preview::file_name;
 use app_core::session_tree::{Tone, session_title};
 use app_core::split_tree::NodeId;
-use app_core::toasts::{FADE_OUT_MS, Toast};
+use app_core::toasts::{FADE_OUT_MS, Notice, NoticeMark, Toast, ToastKind};
 use app_core::workspace::DropFile;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Context, FontWeight, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb, svg,
 };
-
 use protocol::host::HostId;
 
 use super::WorkspaceView;
-use crate::assets::{CLOSE_ICON, FILE_ICON};
+use crate::assets::{CLOSE_ICON, FILE_ICON, INFO_ICON, OPEN_EXTERNAL_ICON};
 use crate::pane_drag::DraggedFile;
 use crate::preview_view::bidi_label;
 use crate::settings_store::SettingsStore;
@@ -30,6 +29,8 @@ enum Click {
     Preview,
     /// Focus the session's pane.
     GoToSession,
+    /// Only close it (a notice).
+    Dismiss,
 }
 
 /// The line naming the newest file (the last of `names`) and counting the rest.
@@ -46,9 +47,13 @@ fn shows_go_to(visible: bool) -> bool {
     !visible
 }
 
-/// A click on the card's body: a file pop-up previews, a status pop-up focuses the pane.
-fn body_click(kind: &AlertKind) -> Click {
-    if matches!(kind, AlertKind::FileSent { .. }) { Click::Preview } else { Click::GoToSession }
+/// A click on the card's body: a file pop-up previews, a status pop-up focuses the pane, a notice only closes.
+fn body_click(kind: &ToastKind) -> Click {
+    match kind {
+        ToastKind::Alert(AlertKind::FileSent { .. }) => Click::Preview,
+        ToastKind::Alert(_) => Click::GoToSession,
+        ToastKind::Notice(_) => Click::Dismiss,
+    }
 }
 
 /// Whether the card has a row of buttons: a comment pop-up has none (a click on it shows the preview).
@@ -85,7 +90,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Shows a comment pop-up (`CommentsResolved`, `CommentSendFailed`) on preview `leaf`, for `session` of `host`.
+    /// Shows a comment pop-up (`CommentsResolved`, `CommentSendFailed`, `CommentChangeFailed`) on preview `leaf`, for
+    /// `session` of `host`.
     pub(super) fn push_comment_toast(
         &mut self,
         leaf: NodeId,
@@ -97,6 +103,21 @@ impl WorkspaceView {
     ) {
         let now = self.now_ms();
         self.toasts.push(leaf, host.clone(), session, kind, now, window.is_window_active());
+        self.reschedule_toasts(window, cx);
+        cx.notify();
+    }
+
+    /// Shows `notice` about pane `leaf` as a short pop-up.
+    pub(super) fn push_notice(
+        &mut self,
+        leaf: NodeId,
+        host: HostId,
+        notice: Notice,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.now_ms();
+        self.toasts.push_notice(leaf, host, notice, now, window.is_window_active());
         self.reschedule_toasts(window, cx);
         cx.notify();
     }
@@ -132,7 +153,8 @@ impl WorkspaceView {
         self.toasts.dismiss(id);
         self.reschedule_toasts(window, cx);
         match (click, &toast.kind) {
-            (Click::Preview, AlertKind::FileSent { files }) => {
+            (Click::Dismiss, _) => {}
+            (Click::Preview, ToastKind::Alert(AlertKind::FileSent { files })) => {
                 if let Some(newest) = files.last() {
                     self.preview_file_for(toast.leaf, &newest.id, window, cx);
                 }
@@ -165,6 +187,10 @@ impl WorkspaceView {
 
     fn render_toast(&self, toast: &Toast, animate: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
+        let kind = match &toast.kind {
+            ToastKind::Alert(kind) => kind,
+            ToastKind::Notice(notice) => return self.render_notice(toast, notice, rtl, animate, theme, cx),
+        };
         let sidebar = self.sidebar.read(cx);
         let info = sidebar.sessions().get(&toast.host, &toast.session);
         let title = info.map(|info| session_title(info).to_string()).unwrap_or_default();
@@ -178,7 +204,7 @@ impl WorkspaceView {
             _ => title.clone(),
         };
         let visible = self.workspace.is_visible(toast.leaf);
-        let (heading, lines): (String, Vec<AnyElement>) = match &toast.kind {
+        let (heading, lines): (String, Vec<AnyElement>) = match kind {
             AlertKind::FileSent { files } => {
                 let names: Vec<String> = files.iter().map(|file| file_name(&file.path)).collect();
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -210,8 +236,8 @@ impl WorkspaceView {
             AlertKind::CommentsResolved { .. }
             | AlertKind::CommentSendFailed { .. }
             | AlertKind::CommentChangeFailed { .. } => {
-                let (heading, body) = describe(&toast.kind, &title, None);
-                let failed = !matches!(toast.kind, AlertKind::CommentsResolved { .. });
+                let (heading, body) = describe(kind, &title, None);
+                let failed = !matches!(kind, AlertKind::CommentsResolved { .. });
                 let mut lines = Vec::new();
                 if !place.is_empty() {
                     lines.push(
@@ -258,6 +284,31 @@ impl WorkspaceView {
         self.toast_card(toast, icon.into_any_element(), heading, lines, visible, animate, theme, cx)
     }
 
+    /// A notice: its mark, heading and line, no buttons.
+    fn render_notice(
+        &self,
+        toast: &Toast,
+        notice: &Notice,
+        rtl: bool,
+        animate: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (icon, color) = match notice.mark {
+            NoticeMark::Opened => (OPEN_EXTERNAL_ICON, theme.tokens.accent),
+            NoticeMark::Problem => (INFO_ICON, theme.tokens.danger),
+        };
+        let mark = svg().path(icon).flex_none().size(theme.ui(14.)).text_color(rgb(color));
+        let line = div()
+            .text_sm()
+            .text_color(rgb(theme.tokens.muted))
+            .min_w_0()
+            .truncate()
+            .child(bidi_label(&notice.line, rtl))
+            .into_any_element();
+        self.toast_card(toast, mark.into_any_element(), notice.heading.clone(), vec![line], true, animate, theme, cx)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn toast_card(
         &self,
@@ -271,10 +322,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = toast.id;
-        let is_file = matches!(toast.kind, AlertKind::FileSent { .. });
-        let buttons = has_buttons(&toast.kind);
+        let is_file = matches!(toast.kind, ToastKind::Alert(AlertKind::FileSent { .. }));
+        let buttons = matches!(&toast.kind, ToastKind::Alert(kind) if has_buttons(kind));
         let dragged = match &toast.kind {
-            AlertKind::FileSent { files } => files.last().map(|file| DraggedFile {
+            ToastKind::Alert(AlertKind::FileSent { files }) => files.last().map(|file| DraggedFile {
                 file: DropFile { host: toast.host.clone(), session: Some(toast.session.clone()), file: file.clone() },
                 name: file_name(&file.path),
             }),
@@ -400,13 +451,15 @@ mod tests {
     }
 
     #[test]
-    fn a_click_targets_the_preview_for_files_and_the_pane_for_status() {
-        let file = AlertKind::FileSent {
+    fn a_click_targets_the_preview_for_files_the_pane_for_status_and_closes_a_notice() {
+        let file = ToastKind::Alert(AlertKind::FileSent {
             files: vec![SentFile { id: "a".into(), path: "/r/a.md".into(), sent_ms: 0, caption: None, backlog: false }],
-        };
+        });
         assert_eq!(body_click(&file), Click::Preview);
-        assert_eq!(body_click(&AlertKind::Finished), Click::GoToSession);
-        assert_eq!(body_click(&AlertKind::NeedsInput { reason: None }), Click::GoToSession);
+        assert_eq!(body_click(&ToastKind::Alert(AlertKind::Finished)), Click::GoToSession);
+        assert_eq!(body_click(&ToastKind::Alert(AlertKind::NeedsInput { reason: None })), Click::GoToSession);
+        let notice = Notice::not_found("/a/b.md", None);
+        assert_eq!(body_click(&ToastKind::Notice(notice)), Click::Dismiss);
     }
 
     #[test]
@@ -426,7 +479,8 @@ mod tests {
         assert!(!has_buttons(&AlertKind::CommentsResolved { path: "/r/a.md".into(), count: 1 }));
         assert!(!has_buttons(&AlertKind::CommentSendFailed { path: "/r/a.md".into(), reason: "x".into() }));
         // A comment pop-up's click shows the preview pane it was raised on.
-        assert_eq!(body_click(&AlertKind::CommentsResolved { path: "/r/a.md".into(), count: 1 }), Click::GoToSession);
+        let resolved = ToastKind::Alert(AlertKind::CommentsResolved { path: "/r/a.md".into(), count: 1 });
+        assert_eq!(body_click(&resolved), Click::GoToSession);
     }
 
     #[test]

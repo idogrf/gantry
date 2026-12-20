@@ -265,6 +265,9 @@ pub struct PaletteColors {
     pub ansi: [u32; 16],
 }
 
+/// The `FileBody::Failed` reason for a path that is a folder or another non-file (a FIFO, a socket).
+pub const NOT_A_FILE: &str = "not a file";
+
 /// The result of a `ReadFile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -3,6 +3,8 @@
 //! The view schedules one timer from [`Toasts::next_wake`] and calls [`Toasts::tick`] when it fires, so nothing runs
 //! while no toast counts down.
 
+use std::path::Path;
+
 use protocol::host::HostId;
 
 use crate::attention::AlertKind;
@@ -12,6 +14,8 @@ use crate::split_tree::NodeId;
 pub const SHOW_MS: u64 = 6_000;
 /// Pop-ups shown at once; the oldest go first.
 pub const MAX_SHOWN: usize = 3;
+/// How long a notice stays (same pauses as [`SHOW_MS`]).
+pub const NOTICE_MS: u64 = 3_000;
 /// The fade-out the caller passes to [`Toasts::tick`] (0 with `animateUi` off).
 pub const FADE_OUT_MS: u64 = 250;
 
@@ -26,8 +30,8 @@ pub struct Toast {
     pub host: HostId,
     /// The session id.
     pub session: String,
-    /// What it says; a `FileSent` toast collects the files of its session.
-    pub kind: AlertKind,
+    /// What it says.
+    pub kind: ToastKind,
     /// Fading out; it can no longer be joined.
     pub leaving: bool,
     /// Time left while paused (hover, inactive window); the full life when it has not started.
@@ -39,12 +43,90 @@ pub struct Toast {
     gone_at: Option<u64>,
 }
 
+/// What a pop-up says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToastKind {
+    /// A session's alert; a `FileSent` toast collects the files of its session.
+    Alert(AlertKind),
+    /// A short note about something the user just did, with no session (`Toast.session` is empty).
+    Notice(Notice),
+}
+
+/// A short note: a heading and one line, no buttons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    /// Its mark.
+    pub mark: NoticeMark,
+    /// What happened.
+    pub heading: String,
+    /// What it happened to.
+    pub line: String,
+}
+
+/// The mark before a notice's heading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeMark {
+    /// Something opened.
+    Opened,
+    /// Something could not be done.
+    Problem,
+}
+
+impl Notice {
+    /// A clicked file opened in the system's app for its type.
+    pub fn opened_file(path: &Path) -> Self {
+        Notice { mark: NoticeMark::Opened, heading: "Opened in default app".into(), line: last_part(path) }
+    }
+
+    /// A clicked folder opened in the file manager.
+    pub fn opened_folder(path: &Path) -> Self {
+        Notice { mark: NoticeMark::Opened, heading: "Opened in file manager".into(), line: last_part(path) }
+    }
+
+    /// A clicked path (`written` as in the pane) does not exist; `host` names an SSH host.
+    pub fn not_found(written: &str, host: Option<&str>) -> Self {
+        let heading = match host {
+            Some(host) => format!("File not found on {host}"),
+            None => "File not found".into(),
+        };
+        Notice { mark: NoticeMark::Problem, heading, line: written.into() }
+    }
+
+    /// A clicked folder that is not on this machine: on SSH host `host`, else in a dev container.
+    pub fn folder_elsewhere(written: &str, host: Option<&str>) -> Self {
+        let heading = match host {
+            Some(host) => format!("Can't open folders on {host}"),
+            None => "Can't open folders in a dev container".into(),
+        };
+        Notice { mark: NoticeMark::Problem, heading, line: written.into() }
+    }
+}
+
+/// The last part of `path`, or all of it when it has none (`/`).
+fn last_part(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
 /// The queue, oldest first.
 #[derive(Default)]
 pub struct Toasts {
     list: Vec<Toast>,
     next_id: u64,
     running: bool,
+}
+
+impl Toast {
+    fn is_notice(&self) -> bool {
+        matches!(self.kind, ToastKind::Notice(_))
+    }
+
+    /// The alert it shows; `None` for a notice.
+    fn alert(&self) -> Option<&AlertKind> {
+        match &self.kind {
+            ToastKind::Alert(kind) => Some(kind),
+            ToastKind::Notice(_) => None,
+        }
+    }
 }
 
 /// Whether a new `kind` joins a shown toast of `shown` kind (same session): sent files join the session's file toast,
@@ -99,17 +181,20 @@ impl Toasts {
         self.running = running;
         let same = |t: &Toast| !t.leaving && t.host == host && t.session == session;
         let mut joined = None;
-        if let Some(at) = self.list.iter().position(|t| same(t) && joins(&t.kind, &kind)) {
+        if let Some(at) = self.list.iter().position(|t| same(t) && t.alert().is_some_and(|shown| joins(shown, &kind))) {
             let mut toast = self.list.remove(at);
             match (&mut toast.kind, &kind) {
-                (AlertKind::FileSent { files: have }, AlertKind::FileSent { files }) => {
+                (ToastKind::Alert(AlertKind::FileSent { files: have }), AlertKind::FileSent { files }) => {
                     for file in files {
                         if !have.iter().any(|h| h.id == file.id) {
                             have.push(file.clone());
                         }
                     }
                 }
-                (AlertKind::CommentsResolved { count: have, .. }, AlertKind::CommentsResolved { count, .. }) => {
+                (
+                    ToastKind::Alert(AlertKind::CommentsResolved { count: have, .. }),
+                    AlertKind::CommentsResolved { count, .. },
+                ) => {
                     *have += count;
                 }
                 _ => {}
@@ -120,7 +205,7 @@ impl Toasts {
             joined = Some(toast.id);
             self.list.push(toast);
         } else {
-            self.list.retain(|t| !(same(t) && replaces(&kind, &t.kind)));
+            self.list.retain(|t| !(same(t) && t.alert().is_some_and(|shown| replaces(&kind, shown))));
         }
         let id = joined.unwrap_or_else(|| {
             self.next_id += 1;
@@ -129,7 +214,7 @@ impl Toasts {
                 leaf,
                 host,
                 session,
-                kind,
+                kind: ToastKind::Alert(kind),
                 leaving: false,
                 left_ms: SHOW_MS,
                 deadline: None,
@@ -140,12 +225,40 @@ impl Toasts {
             self.list.push(toast);
             self.next_id
         });
+        self.keep_max();
+        id
+    }
+
+    /// Shows `notice` for [`NOTICE_MS`] about pane `leaf`, replacing the notice shown before it.
+    pub fn push_notice(&mut self, leaf: NodeId, host: HostId, notice: Notice, now_ms: u64, running: bool) -> u64 {
+        self.running = running;
+        self.list.retain(|t| !(t.is_notice() && !t.leaving));
+        self.next_id += 1;
+        let mut toast = Toast {
+            id: self.next_id,
+            leaf,
+            host,
+            session: String::new(),
+            kind: ToastKind::Notice(notice),
+            leaving: false,
+            left_ms: NOTICE_MS,
+            deadline: None,
+            hovered: false,
+            gone_at: None,
+        };
+        toast.arm(now_ms, running);
+        self.list.push(toast);
+        self.keep_max();
+        self.next_id
+    }
+
+    /// Drops the oldest while more than [`MAX_SHOWN`] are not leaving.
+    fn keep_max(&mut self) {
         while self.list.iter().filter(|t| !t.leaving).count() > MAX_SHOWN {
             if let Some(at) = self.list.iter().position(|t| !t.leaving) {
                 self.list.remove(at);
             }
         }
-        id
     }
 
     /// Pauses (window inactive) or resumes every toast's time, keeping what is left.
@@ -219,6 +332,7 @@ impl Toasts {
 mod tests {
     use super::*;
     use protocol::message::SentFile;
+    use std::path::Path;
 
     fn push(t: &mut Toasts, leaf: NodeId, session: &str, kind: AlertKind, now: u64, running: bool) -> u64 {
         t.push(leaf, HostId::local(), session.into(), kind, now, running)
@@ -244,7 +358,7 @@ mod tests {
 
     fn file_ids(t: &Toast) -> Vec<String> {
         match &t.kind {
-            AlertKind::FileSent { files } => files.iter().map(|f| f.id.clone()).collect(),
+            ToastKind::Alert(AlertKind::FileSent { files }) => files.iter().map(|f| f.id.clone()).collect(),
             _ => panic!("not a file toast"),
         }
     }
@@ -356,7 +470,7 @@ mod tests {
         push(&mut t, 1, "s", needs(), 0, true);
         push(&mut t, 1, "s", AlertKind::Finished, 10, true);
         assert_eq!(t.shown().len(), 1);
-        assert_eq!(t.shown()[0].kind, AlertKind::Finished);
+        assert_eq!(t.shown()[0].kind, ToastKind::Alert(AlertKind::Finished));
     }
 
     fn resolved(path: &str, count: usize) -> AlertKind {
@@ -376,7 +490,7 @@ mod tests {
         assert_eq!(first, again);
         assert_eq!(t.shown().len(), 2);
         // The joined toast is now the newest, with the counts added and its time restarted.
-        assert_eq!(t.shown()[1].kind, resolved("/r/a.md", 3));
+        assert_eq!(t.shown()[1].kind, ToastKind::Alert(resolved("/r/a.md", 3)));
         assert_eq!(t.next_wake(2000), Some(4010));
     }
 
@@ -387,7 +501,7 @@ mod tests {
         push(&mut t, 1, "s", resolved("/r/a.md", 1), 0, true);
         push(&mut t, 1, "s", failed("/r/a.md", "no socket"), 0, true);
         push(&mut t, 1, "s", AlertKind::Finished, 0, true);
-        let kinds: Vec<_> = t.shown().iter().map(|x| x.kind.clone()).collect();
+        let kinds: Vec<_> = t.shown().iter().filter_map(|x| x.alert().cloned()).collect();
         assert_eq!(kinds, [resolved("/r/a.md", 1), failed("/r/a.md", "no socket"), AlertKind::Finished]);
     }
 
@@ -397,7 +511,7 @@ mod tests {
         push(&mut t, 1, "s", failed("/r/a.md", "one"), 0, true);
         push(&mut t, 1, "s", failed("/r/b.md", "other file"), 0, true);
         push(&mut t, 1, "s", failed("/r/a.md", "two"), 0, true);
-        let kinds: Vec<_> = t.shown().iter().map(|x| x.kind.clone()).collect();
+        let kinds: Vec<_> = t.shown().iter().filter_map(|x| x.alert().cloned()).collect();
         assert_eq!(kinds, [failed("/r/b.md", "other file"), failed("/r/a.md", "two")]);
     }
 
@@ -424,5 +538,60 @@ mod tests {
         // One status toast and one file toast.
         assert_eq!(t.shown().len(), 2);
         assert_eq!(file_ids(&t.shown()[1]).len(), 20);
+    }
+
+    fn notice(heading: &str) -> Notice {
+        Notice { mark: NoticeMark::Opened, heading: heading.into(), line: "x".into() }
+    }
+
+    #[test]
+    fn a_notice_leaves_after_three_seconds() {
+        let mut t = Toasts::default();
+        t.push_notice(1, HostId::local(), notice("Opened"), 0, true);
+        assert_eq!(t.next_wake(0), Some(NOTICE_MS));
+        assert!(t.tick(NOTICE_MS, 0));
+        assert!(t.shown().is_empty());
+    }
+
+    #[test]
+    fn a_notice_replaces_the_previous_notice_only() {
+        let mut t = Toasts::default();
+        push(&mut t, 1, "s", needs(), 0, true);
+        t.push_notice(1, HostId::local(), notice("first"), 0, true);
+        t.push_notice(2, HostId::named("box"), notice("second"), 10, true);
+        assert_eq!(t.shown().len(), 2);
+        assert_eq!(t.shown()[0].kind, ToastKind::Alert(needs()));
+        assert_eq!(t.shown()[1].kind, ToastKind::Notice(notice("second")));
+    }
+
+    #[test]
+    fn a_status_toast_never_replaces_a_notice() {
+        let mut t = Toasts::default();
+        t.push_notice(1, HostId::local(), notice("n"), 0, true);
+        push(&mut t, 1, "", needs(), 0, true);
+        assert_eq!(t.shown().len(), 2);
+    }
+
+    #[test]
+    fn notices_name_what_happened() {
+        let opened = Notice::opened_file(Path::new("/r/sounds/blip.wav"));
+        assert_eq!(
+            (opened.mark, opened.heading.as_str(), opened.line.as_str()),
+            (NoticeMark::Opened, "Opened in default app", "blip.wav")
+        );
+        let folder = Notice::opened_folder(Path::new("/r/docs"));
+        assert_eq!((folder.heading.as_str(), folder.line.as_str()), ("Opened in file manager", "docs"));
+        let gone = Notice::not_found("~/x/nope.md", None);
+        assert_eq!(
+            (gone.mark, gone.heading.as_str(), gone.line.as_str()),
+            (NoticeMark::Problem, "File not found", "~/x/nope.md")
+        );
+        assert_eq!(Notice::not_found("/a/b.md", Some("build-box")).heading, "File not found on build-box");
+        let away = Notice::folder_elsewhere("/srv/data", Some("build-box"));
+        assert_eq!(
+            (away.mark, away.heading.as_str(), away.line.as_str()),
+            (NoticeMark::Problem, "Can't open folders on build-box", "/srv/data")
+        );
+        assert_eq!(Notice::folder_elsewhere("/workspaces/p", None).heading, "Can't open folders in a dev container");
     }
 }

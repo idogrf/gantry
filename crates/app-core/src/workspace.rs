@@ -1456,6 +1456,43 @@ impl Workspace {
         }
     }
 
+    /// Show `file` (Ctrl/Cmd+clicked in leaf `beside`) in a holding pane, focused: the visible tab's holding pane
+    /// switches to it, else a new one splits to the right of `beside`, else (a full tab) opens in a new tab. `None`
+    /// unless `beside` is a pane of the visible, non-Settings tab.
+    pub fn open_held(&mut self, file: &DropFile, beside: NodeId, sessions: &SessionStore) -> Option<NodeId> {
+        let tab = self.tab_of(beside).filter(|tab| *tab == self.active && !self.tabs[*tab].settings)?;
+        let holding = self.tabs[tab].root.leaves().into_iter().find(|leaf| self.is_holding(*leaf));
+        let shown = match holding {
+            Some(leaf) => {
+                // Already holding this file: `drop_file` refuses, the pane only gets the focus.
+                self.drop_file(file, leaf, DropZone::Center, sessions);
+                leaf
+            }
+            None if self.tabs[tab].root.leaves().len() < MAX_PANES_PER_TAB => {
+                self.drop_file(file, beside, DropZone::Edge(Direction::Right), sessions)?
+            }
+            None => {
+                let same_host = self.leaves.get(&beside).is_some_and(|leaf| leaf.host == file.host);
+                let folder = if same_host { self.drop_folder(beside, sessions) } else { file_folder(file) };
+                let project = self.leaves.get(&beside).and_then(|leaf| leaf.project.clone());
+                let leaf = self.new_tab_on(PaneLaunch::preview(folder), file.host.clone());
+                self.leaves.get_mut(&leaf).expect("the leaf was just created").preview = Some(PreviewLeaf {
+                    follows: None,
+                    held: Some(file.file.clone()),
+                    session: None,
+                    active: None,
+                    linked: Vec::new(),
+                });
+                if let Some(project) = project {
+                    self.set_leaf_project(leaf, Some(&project));
+                }
+                leaf
+            }
+        };
+        self.focus(shown);
+        Some(shown)
+    }
+
     /// Whether a following preview of `session` on `host` is a pane of the visible tab.
     pub fn following_preview_in_view(&self, host: &HostId, session: &str) -> bool {
         let Some(tab) = self.active_tab().filter(|tab| !tab.settings) else { return false };
@@ -5312,6 +5349,61 @@ mod tests {
         assert_eq!((first.leaves(), second.leaves()), (vec![claude], vec![leaf]));
         assert_eq!(ws.preview_files(leaf, &store), vec![&file.file]);
         assert_eq!(ws.preview_active(leaf, &store), Some(&file.file));
+    }
+
+    #[test]
+    fn open_held_splits_a_holding_pane_right_of_the_clicked_pane() {
+        let mut ws = Workspace::default();
+        let claude = claude_with(&mut ws, 1, "s1");
+        let file = drop_of(HostId::local(), None, "a");
+        let leaf = ws.open_held(&file, claude, &SessionStore::default()).unwrap();
+        assert!(ws.is_holding(leaf) && ws.is_consistent());
+        assert_eq!(ws.focused(), Some(leaf));
+        let Node::Split { first, second, .. } = &ws.tabs[ws.active].root else { panic!("expected a split") };
+        assert_eq!((first.leaves(), second.leaves()), (vec![claude], vec![leaf]));
+    }
+
+    #[test]
+    fn open_held_switches_the_tabs_holding_pane() {
+        let mut ws = Workspace::default();
+        let claude = claude_with(&mut ws, 1, "s1");
+        let store = SessionStore::default();
+        let leaf = ws.open_held(&drop_of(HostId::local(), None, "a"), claude, &store).unwrap();
+        ws.focus(claude);
+        let other = drop_of(HostId::named("build-box"), None, "b");
+        assert_eq!(ws.open_held(&other, claude, &store), Some(leaf));
+        assert_eq!(ws.tabs[ws.active].root.leaves().len(), 2);
+        assert_eq!(ws.leaves[&leaf].preview.as_ref().unwrap().held.as_ref(), Some(&other.file));
+        assert_eq!(ws.leaves[&leaf].host, HostId::named("build-box"));
+        assert_eq!(ws.focused(), Some(leaf));
+    }
+
+    #[test]
+    fn open_held_of_the_held_file_focuses_its_pane() {
+        let mut ws = Workspace::default();
+        let claude = claude_with(&mut ws, 1, "s1");
+        let store = SessionStore::default();
+        let file = drop_of(HostId::local(), None, "a");
+        let leaf = ws.open_held(&file, claude, &store).unwrap();
+        ws.focus(claude);
+        assert_eq!(ws.open_held(&file, claude, &store), Some(leaf));
+        assert_eq!(ws.focused(), Some(leaf));
+    }
+
+    #[test]
+    fn open_held_in_a_full_tab_opens_a_new_tab() {
+        let mut ws = Workspace::default();
+        let claude = claude_with(&mut ws, 1, "s1");
+        for _ in 0..3 {
+            ws.split(Axis::Vertical, shell("/r")).unwrap();
+        }
+        ws.focus(claude);
+        let file = drop_of(HostId::named("build-box"), None, "a");
+        let leaf = ws.open_held(&file, claude, &SessionStore::default()).unwrap();
+        assert!(ws.is_holding(leaf) && ws.is_consistent());
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tabs[ws.active].root.leaves(), vec![leaf]);
+        assert_eq!(ws.leaves[&leaf].host, HostId::named("build-box"));
     }
 
     #[test]

@@ -389,6 +389,8 @@ pub struct WorkspaceView {
     /// Remote files an Open in system viewer waits for, with the sent file's id: the reply writes the copy and opens
     /// it.
     open_after_read: HashMap<app_core::preview_reads::FileKey, String>,
+    /// Remote files a Ctrl/Cmd+click waits to hear exist, with the pane clicked in: the reply opens them held.
+    open_path_after_read: HashMap<app_core::preview_reads::FileKey, NodeId>,
     /// The timer that asks for the shown files again every `preview_reads::POLL`.
     preview_task: Option<Task<()>>,
     /// What each preview's sidebar entry last got (title, directory), to refresh it when it changes.
@@ -743,6 +745,7 @@ impl WorkspaceView {
             parse_queued: HashMap::new(),
             pending_release: Vec::new(),
             open_after_read: HashMap::new(),
+            open_path_after_read: HashMap::new(),
             preview_task: None,
             pending: HashMap::new(),
             next_request: 0,

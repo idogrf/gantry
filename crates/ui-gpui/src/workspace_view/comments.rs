@@ -7,11 +7,11 @@ use std::path::PathBuf;
 
 use app_core::attention::AlertKind;
 use app_core::comment_anchor::Anchor;
-use app_core::comments::{FileComments, SendBlock, bypass_warning, new_comment, send_target};
+use app_core::comments::{FileComments, SendBlock, bypass_warning, new_comment, send_target, watch_paths};
 use app_core::preview::{FileKind, kind_of};
 use app_core::split_tree::NodeId;
 use gpui::{App, Context, Window};
-use protocol::comments::{Comment, CommentState};
+use protocol::comments::Comment;
 use protocol::host::HostId;
 
 use super::WorkspaceView;
@@ -22,20 +22,15 @@ impl WorkspaceView {
     /// The markdown files on screen, per host: the active file of each preview pane in the visible tab (focused window
     /// or not), as the daemon is asked about them.
     fn comment_files_on_screen(&self, cx: &App) -> BTreeMap<HostId, Vec<String>> {
-        let mut out: BTreeMap<HostId, Vec<String>> = BTreeMap::new();
-        let Some(tab) = self.workspace.active_tab().filter(|tab| !tab.settings) else { return out };
-        for leaf in tab.root.leaves() {
-            if let Some((host, path)) = self.comment_file(leaf, cx) {
-                let paths = out.entry(host).or_default();
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-        for paths in out.values_mut() {
-            paths.sort();
-        }
-        out
+        let Some(tab) = self.workspace.active_tab().filter(|tab| !tab.settings) else { return BTreeMap::new() };
+        let shown = tab
+            .root
+            .leaves()
+            .into_iter()
+            .filter(|leaf| self.previews.contains_key(leaf))
+            .filter_map(|leaf| self.active_file(leaf, cx))
+            .map(|(key, _)| (key.host, key.path));
+        watch_paths(shown)
     }
 
     /// The host and path of preview `leaf`'s active file when it is markdown (the only kind that takes comments).
@@ -48,7 +43,9 @@ impl WorkspaceView {
     }
 
     /// Tell each connected host which of its markdown files are on screen when that changed (`WatchComments`, the
-    /// same rules as `WatchSentFiles`), and forget the comments of files no longer shown.
+    /// same rules as `WatchSentFiles`), and forget the comments of files no longer shown. Runs wherever the files on
+    /// screen can change: `push_preview_models` (every model change: a file tab, a new file, the session list),
+    /// `previews_in_view` (another tab, the window) and `sync_watch` (a closed pane).
     pub(super) fn sync_comment_watch(&mut self, cx: &mut Context<Self>) {
         let want = self.comment_files_on_screen(cx);
         let connected: Vec<HostId> =
@@ -87,16 +84,20 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // A late reply for a file no longer watched would become a stale baseline when the file comes back.
+        if !self.comments_watched.get(host).is_some_and(|paths| paths.iter().any(|watched| watched == path)) {
+            return;
+        }
         let key = (host.clone(), path.to_string());
-        let resolved = self.comments.get(&key).map_or(0, |known| known.newly_resolved(comments));
+        let (resolved, resolver) = self.comments.get(&key).map_or((0, None), |known| {
+            let now: Vec<&Comment> = known.resolved_now(comments).collect();
+            (now.len(), now.iter().find_map(|comment| comment.session.clone()))
+        });
         self.comments.insert(key, FileComments { comments: comments.to_vec() });
         if resolved > 0
             && let Some(leaf) = self.comment_leaf(host, path, cx)
         {
-            let session = comments
-                .iter()
-                .filter(|comment| comment.state == CommentState::Resolved)
-                .find_map(|comment| comment.session.clone())
+            let session = resolver
                 .or_else(|| self.workspace.preview_session(leaf).map(|(_, id)| id.to_string()))
                 .unwrap_or_default();
             let kind = AlertKind::CommentsResolved { path: PathBuf::from(path), count: resolved };

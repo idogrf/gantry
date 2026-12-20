@@ -1362,6 +1362,7 @@ impl WorkspaceView {
     fn push_preview_models(&mut self, cx: &mut Context<Self>) -> bool {
         let rows_changed = self.push_models(cx);
         self.pdf_refresh(cx);
+        self.sync_comment_watch(cx);
         rows_changed
     }
 

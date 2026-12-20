@@ -1,11 +1,15 @@
 //! The GUI's side of review comments, without drawing: a file's comments as the daemon last sent them, where a Send
 //! goes and what blocks it.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use protocol::comments::{Comment, CommentState, NewComment};
 use protocol::host::HostId;
 use protocol::message::{SessionInfo, SessionState};
 
 use crate::comment_anchor::Anchor;
+use crate::preview::{FileKind, kind_of};
 use crate::sessions::SessionStore;
 use crate::workspace::PreviewLeaf;
 
@@ -42,14 +46,31 @@ impl FileComments {
     /// How many comments of `newer` are resolved there but were here and not resolved: only the transitions, so a
     /// note replaced on a resolved comment, or a comment first seen resolved, counts nothing.
     pub fn newly_resolved(&self, newer: &[Comment]) -> usize {
-        newer
-            .iter()
-            .filter(|comment| comment.state == CommentState::Resolved)
-            .filter(|comment| {
-                self.comments.iter().any(|old| old.id == comment.id && old.state != CommentState::Resolved)
-            })
-            .count()
+        self.resolved_now(newer).count()
     }
+
+    /// The comments of `newer` that turned resolved since this list (the ones `newly_resolved` counts).
+    pub fn resolved_now<'a>(&'a self, newer: &'a [Comment]) -> impl Iterator<Item = &'a Comment> + 'a {
+        newer.iter().filter(|comment| comment.state == CommentState::Resolved).filter(|comment| {
+            self.comments.iter().any(|old| old.id == comment.id && old.state != CommentState::Resolved)
+        })
+    }
+}
+
+/// What each host's daemon is asked to watch for comments, given the active file of each preview pane on screen: the
+/// markdown files only, per host, each once, sorted (so an unchanged screen gives an equal list).
+pub fn watch_paths(shown: impl IntoIterator<Item = (HostId, PathBuf)>) -> BTreeMap<HostId, Vec<String>> {
+    let mut out: BTreeMap<HostId, Vec<String>> = BTreeMap::new();
+    for (host, path) in shown {
+        if kind_of(&path) == FileKind::Markdown {
+            out.entry(host).or_default().push(path.to_string_lossy().into_owned());
+        }
+    }
+    for paths in out.values_mut() {
+        paths.sort();
+        paths.dedup();
+    }
+    out
 }
 
 /// Why a Send cannot go out now.
@@ -238,6 +259,36 @@ mod tests {
         ];
         assert_eq!(before.newly_resolved(&after), 2);
         assert_eq!(FileComments::default().newly_resolved(&after), 0);
+    }
+
+    #[test]
+    fn resolved_now_gives_only_the_transitions() {
+        // An older resolved comment sent to another session (before a /clear) is not one of them.
+        let old = Comment { session: Some("before-clear".into()), ..comment("c1", CommentState::Resolved) };
+        let before = FileComments { comments: vec![old.clone(), comment("c2", CommentState::Sent)] };
+        let now = Comment { session: Some("now".into()), ..comment("c2", CommentState::Resolved) };
+        let after = vec![old, now];
+        let ids: Vec<_> = before.resolved_now(&after).map(|c| c.session.as_deref()).collect();
+        assert_eq!(ids, [Some("now")]);
+    }
+
+    #[test]
+    fn watch_paths_keeps_markdown_per_host_once() {
+        let local = HostId::local();
+        let remote = HostId::named("box");
+        let shown = vec![
+            (local.clone(), PathBuf::from("/w/b.md")),
+            (local.clone(), PathBuf::from("/w/a.md")),
+            (local.clone(), PathBuf::from("/w/b.md")), // two panes on one file
+            (local.clone(), PathBuf::from("/w/shot.png")),
+            (remote.clone(), PathBuf::from("/srv/plan.md")),
+            (remote.clone(), PathBuf::from("/srv/notes.txt")),
+        ];
+        let want = watch_paths(shown);
+        assert_eq!(want[&local], ["/w/a.md", "/w/b.md"]);
+        assert_eq!(want[&remote], ["/srv/plan.md"]);
+        // A screen with no markdown asks for nothing.
+        assert!(watch_paths(vec![(local, PathBuf::from("/w/x.pdf"))]).is_empty());
     }
 
     #[test]

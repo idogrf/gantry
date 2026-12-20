@@ -77,7 +77,9 @@ pub fn run_daemon(options: DaemonOptions) -> anyhow::Result<DaemonOutcome> {
         };
         let claude_dir = claude_dir.or_else(|| claude_index::config::config_dir(&base_env));
         let containers_file = Some(paths.containers_file.clone());
-        let plugin_dir = match std::env::current_exe().and_then(|exe| write_plugin(&paths.plugin_dir, &exe)) {
+        let plugin_dir = match std::env::current_exe().and_then(|exe| {
+            write_plugin(&paths.plugin_dir, &exe, paths.plugin_dir.parent().unwrap_or(&paths.plugin_dir))
+        }) {
             Ok(()) => Some(paths.plugin_dir.clone()),
             Err(err) => {
                 tracing::warn!("the preview plugin was not written: {err}");

@@ -66,7 +66,15 @@ fn preview_mcp_main() -> ExitCode {
     };
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    match daemon::preview_mcp::run(stdin.lock(), stdout.lock(), &cwd, std::env::home_dir().as_deref()) {
+    // `--data <comments dir>` (written into the plugin) turns the comment tools on; an older plugin has none.
+    let mut args = std::env::args().skip(2);
+    let mut store = None;
+    while let Some(arg) = args.next() {
+        if arg == "--data" {
+            store = args.next().map(|dir| daemon::comments::CommentStore::new(dir.into()));
+        }
+    }
+    match daemon::preview_mcp::run(stdin.lock(), stdout.lock(), &cwd, std::env::home_dir().as_deref(), store.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("gantry preview-mcp: {err}");

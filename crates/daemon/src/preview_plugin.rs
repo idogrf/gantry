@@ -9,23 +9,30 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use claude_index::sent_files::TOOL_NAME;
+
+/// The full name of the tool that lists a file's review comments.
+const TOOL_LIST_COMMENTS: &str = "mcp__plugin_gantry_preview__list_comments";
+/// The full name of the tool that resolves a review comment.
+const TOOL_RESOLVE_COMMENT: &str = "mcp__plugin_gantry_preview__resolve_comment";
 use serde_json::json;
 
 /// Added to the system prompt of a preview Claude pane.
-pub const INSTRUCTION: &str = "This session runs inside Gantry, a terminal app with a preview pane beside this terminal. You have a tool, mcp__plugin_gantry_preview__show_in_preview (input: {\"paths\": [\"<path>\", ...], \"caption\": \"<optional>\"}), that shows files to the user in that pane. Call it, without being asked, once a file meant for the user to look at is complete: after writing a plan, spec, design note, report or other document for the user to read; after making a screenshot, chart, diagram or other image. Do not call it for source files you edit as part of a task, or for scratch files.";
+pub const INSTRUCTION: &str = "This session runs inside Gantry, a terminal app with a preview pane beside this terminal. You have a tool, mcp__plugin_gantry_preview__show_in_preview (input: {\"paths\": [\"<path>\", ...], \"caption\": \"<optional>\"}), that shows files to the user in that pane. Call it, without being asked, once a file meant for the user to look at is complete: after writing a plan, spec, design note, report or other document for the user to read; after making a screenshot, chart, diagram or other image. Do not call it for source files you edit as part of a task, or for scratch files. When the user sends review comments from Gantry, address each one, then call resolve_comment with its id and a one-line note of what you did.";
 
 /// The oldest Claude Code that takes the plugin flags.
 pub const MIN_CLAUDE: (u32, u32, u32) = (2, 1, 332);
 
-/// Write the plugin into `dir`: its manifest and the MCP server entry that runs `<exe> preview-mcp`. A file whose
-/// content already matches is left alone.
-pub fn write_plugin(dir: &Path, exe: &Path) -> io::Result<()> {
+/// Write the plugin into `dir`: its manifest and the MCP server entry that runs `<exe> preview-mcp --data <comments>`,
+/// the comments folder under `data` (`<data>/<profile>`). A file whose content already matches is left alone.
+pub fn write_plugin(dir: &Path, exe: &Path, data: &Path) -> io::Result<()> {
     let manifest = json!({
         "name": "gantry",
         "version": protocol::build::VERSION,
         "description": "Lets Claude show files in Gantry's preview pane.",
     });
-    let mcp = json!({"mcpServers": {"preview": {"command": exe.to_string_lossy(), "args": ["preview-mcp"]}}});
+    let comments = data.join("comments");
+    let args = json!(["preview-mcp", "--data", comments.to_string_lossy()]);
+    let mcp = json!({"mcpServers": {"preview": {"command": exe.to_string_lossy(), "args": args}}});
     write_if_changed(&dir.join(".claude-plugin").join("plugin.json"), &manifest.to_string())?;
     write_if_changed(&dir.join(".mcp.json"), &mcp.to_string())
 }
@@ -47,6 +54,8 @@ pub fn preview_args(dir: &Path) -> Vec<String> {
         dir.to_string_lossy().into_owned(),
         "--allowedTools".into(),
         TOOL_NAME.into(),
+        TOOL_LIST_COMMENTS.into(),
+        TOOL_RESOLVE_COMMENT.into(),
         "--append-system-prompt".into(),
         INSTRUCTION.into(),
     ]
@@ -122,7 +131,7 @@ mod tests {
     #[test]
     fn write_plugin_writes_both_files() {
         let dir = tempfile::tempdir().unwrap();
-        write_plugin(dir.path(), Path::new("/opt/gantryd")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d/default")).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(".claude-plugin/plugin.json")).unwrap())
                 .unwrap();
@@ -136,20 +145,23 @@ mod tests {
         );
         let mcp: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap()).unwrap();
-        assert_eq!(mcp, json!({"mcpServers": {"preview": {"command": "/opt/gantryd", "args": ["preview-mcp"]}}}));
+        assert_eq!(
+            mcp,
+            json!({"mcpServers": {"preview": {"command": "/opt/gantryd", "args": ["preview-mcp", "--data", "/d/default/comments"]}}})
+        );
     }
 
     #[test]
     fn write_plugin_leaves_equal_files_alone() {
         let dir = tempfile::tempdir().unwrap();
-        write_plugin(dir.path(), Path::new("/opt/gantryd")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d/default")).unwrap();
         let files = [dir.path().join(".claude-plugin/plugin.json"), dir.path().join(".mcp.json")];
         let before: Vec<_> = files.iter().map(|f| std::fs::metadata(f).unwrap().modified().unwrap()).collect();
         std::thread::sleep(Duration::from_millis(30));
-        write_plugin(dir.path(), Path::new("/opt/gantryd")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/gantryd"), Path::new("/d/default")).unwrap();
         let after: Vec<_> = files.iter().map(|f| std::fs::metadata(f).unwrap().modified().unwrap()).collect();
         assert_eq!(before, after);
-        write_plugin(dir.path(), Path::new("/opt/other")).unwrap();
+        write_plugin(dir.path(), Path::new("/opt/other"), Path::new("/d/default")).unwrap();
         assert!(std::fs::read_to_string(&files[1]).unwrap().contains("/opt/other"));
     }
 
@@ -162,8 +174,10 @@ mod tests {
                 "/p/claude-plugin",
                 "--allowedTools",
                 "mcp__plugin_gantry_preview__show_in_preview",
+                "mcp__plugin_gantry_preview__list_comments",
+                "mcp__plugin_gantry_preview__resolve_comment",
                 "--append-system-prompt",
-                "This session runs inside Gantry, a terminal app with a preview pane beside this terminal. You have a tool, mcp__plugin_gantry_preview__show_in_preview (input: {\"paths\": [\"<path>\", ...], \"caption\": \"<optional>\"}), that shows files to the user in that pane. Call it, without being asked, once a file meant for the user to look at is complete: after writing a plan, spec, design note, report or other document for the user to read; after making a screenshot, chart, diagram or other image. Do not call it for source files you edit as part of a task, or for scratch files.",
+                "This session runs inside Gantry, a terminal app with a preview pane beside this terminal. You have a tool, mcp__plugin_gantry_preview__show_in_preview (input: {\"paths\": [\"<path>\", ...], \"caption\": \"<optional>\"}), that shows files to the user in that pane. Call it, without being asked, once a file meant for the user to look at is complete: after writing a plan, spec, design note, report or other document for the user to read; after making a screenshot, chart, diagram or other image. Do not call it for source files you edit as part of a task, or for scratch files. When the user sends review comments from Gantry, address each one, then call resolve_comment with its id and a one-line note of what you did.",
             ]
         );
     }

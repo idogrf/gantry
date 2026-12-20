@@ -87,6 +87,7 @@ fn same_model(a: &PreviewModel, b: &PreviewModel) -> bool {
         && a.images.len() == b.images.len()
         && a.images.iter().all(|(path, x)| b.images.get(path).is_some_and(|y| same_content(x, y)))
         && a.closed == b.closed
+        && (&a.comments, &a.send_block, a.bypass) == (&b.comments, &b.send_block, b.bypass)
         && a.tabs.len() == b.tabs.len()
         && a.tabs.iter().zip(&b.tabs).all(|(x, y)| {
             (&x.id, &x.name, &x.path, &x.caption, x.unseen, x.sent_ms)
@@ -1315,6 +1316,9 @@ impl WorkspaceView {
             can_open,
             pdf_pages,
             pdf_failed,
+            comments: self.file_comments(leaf, cx).cloned(),
+            send_block: self.comment_send_target(leaf, cx).err(),
+            bypass: self.comment_bypass(leaf, cx),
         }
     }
 
@@ -1503,6 +1507,13 @@ impl WorkspaceView {
             PreviewEvent::PdfInView => {
                 self.push_preview_models(cx);
             }
+            PreviewEvent::AddComment { anchor, text, send } => {
+                self.add_comment(leaf, anchor.clone(), text.clone(), *send, window, cx)
+            }
+            PreviewEvent::EditComment { id, text } => self.edit_comment(leaf, id, text, cx),
+            PreviewEvent::DeleteComment(id) => self.delete_comment(leaf, id, cx),
+            PreviewEvent::ReopenComment(id) => self.reopen_comment(leaf, id, cx),
+            PreviewEvent::SendComments => self.send_comments(leaf, window, cx),
         }
     }
 }
@@ -1603,6 +1614,9 @@ mod tests {
             can_open: false,
             pdf_pages: HashMap::new(),
             pdf_failed: HashSet::new(),
+            comments: None,
+            send_block: None,
+            bypass: false,
         }
     }
 

@@ -144,7 +144,6 @@ impl WorkspaceView {
 }
 
 /// What the preview's comment events call, and what its model reads.
-#[expect(dead_code, reason = "the preview's comment card and bar call these; they come with the comment UI")]
 impl WorkspaceView {
     /// The comments of preview `leaf`'s active markdown file; `None` before its daemon sent them (or not markdown).
     pub(super) fn file_comments(&self, leaf: NodeId, cx: &App) -> Option<&FileComments> {

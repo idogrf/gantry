@@ -76,6 +76,7 @@ pub const ACTIONS: &[Action] = &[
         linux: None,
         macos: None,
     },
+    action("addComment", Group::Panes, "Add a comment on the selection", "ctrl-m", "cmd-m"),
     action("focusLeft", Group::Focus, "Focus left", "ctrl-shift-left", "cmd-alt-left"),
     action("focusRight", Group::Focus, "Focus right", "ctrl-shift-right", "cmd-alt-right"),
     action("focusUp", Group::Focus, "Focus up", "ctrl-shift-up", "cmd-alt-up"),
@@ -266,8 +267,13 @@ pub enum Check {
     Invalid,
 }
 
+/// Whether `action` is bound only while a preview pane is focused, so its key never reaches a terminal.
+fn preview_only(action: &str) -> bool {
+    action == "addComment"
+}
+
 /// Whether `keystroke` (GPUI syntax, e.g. `ctrl-shift-d`) is usable for `action`, given the `current` resolved
-/// bindings.
+/// bindings. Ctrl+letter is kept for the terminal except for an action bound only in the preview.
 pub fn check(keystroke: &str, action: &str, current: &[(&'static str, String)]) -> Check {
     let Some(parsed) = parse(keystroke) else { return Check::Invalid };
     if parsed.key.is_empty() {
@@ -280,7 +286,7 @@ pub fn check(keystroke: &str, action: &str, current: &[(&'static str, String)]) 
         return Check::Reserved("needs Ctrl, Alt or Cmd");
     }
     let letter = parsed.key.len() == 1 && parsed.key.as_bytes()[0].is_ascii_alphabetic();
-    if parsed.ctrl && !parsed.alt && !parsed.shift && !parsed.cmd && letter {
+    if parsed.ctrl && !parsed.alt && !parsed.shift && !parsed.cmd && letter && !preview_only(action) {
         return Check::Reserved("belongs to the terminal");
     }
     match conflict(keystroke, action, current) {
@@ -295,9 +301,9 @@ pub fn conflict(keystroke: &str, action: &str, current: &[(&'static str, String)
     current.iter().find(|(id, bound)| *id != action && canonical(bound) == wanted).map(|(id, _)| *id)
 }
 
-/// Whether binding `keystroke` takes it away from programs in the terminal.
-pub fn takes_from_terminal(keystroke: &str) -> bool {
-    matches!(check(keystroke, "", &[]), Check::Reserved(_))
+/// Whether binding `keystroke` to `action` takes it away from programs in the terminal.
+pub fn takes_from_terminal(keystroke: &str, action: &str) -> bool {
+    matches!(check(keystroke, action, &[]), Check::Reserved(_))
 }
 
 /// Display text: `Ctrl+Shift+R` (Linux, Windows), `⌘⇧R` (macOS); `Not set` for `None`.
@@ -384,6 +390,7 @@ mod tests {
             ("splitDownClaude", "ctrl-shift-e"),
             ("splitDownShell", "ctrl-shift-alt-e"),
             ("closePane", "ctrl-shift-w"),
+            ("addComment", "ctrl-m"),
             ("focusLeft", "ctrl-shift-left"),
             ("focusRight", "ctrl-shift-right"),
             ("focusUp", "ctrl-shift-up"),
@@ -407,7 +414,7 @@ mod tests {
         for (id, key) in expected {
             assert_eq!(ks(&linux, id).first().map(String::as_str), Some(key), "{id}");
         }
-        assert_eq!(linux.len(), expected.len() + 1, "26 single bindings, the zoom alias");
+        assert_eq!(linux.len(), expected.len() + 1, "27 single bindings, the zoom alias");
         let mac = bindings(&none(), Platform::MacOs);
         assert_eq!(ks(&mac, "nextTab"), ["cmd-shift-]", "ctrl-tab"]);
         assert_eq!(ks(&mac, "previousTab"), ["cmd-shift-[", "ctrl-shift-tab"]);
@@ -463,8 +470,9 @@ mod tests {
 
     #[test]
     fn terminal_keys_are_marked_and_still_clash() {
-        assert!(takes_from_terminal("ctrl-w") && takes_from_terminal("enter") && takes_from_terminal("t"));
-        assert!(!takes_from_terminal("ctrl-shift-w") && !takes_from_terminal("bogus-key"));
+        let takes = |key| takes_from_terminal(key, "closePane");
+        assert!(takes("ctrl-w") && takes("enter") && takes("t"));
+        assert!(!takes("ctrl-shift-w") && !takes("bogus-key"));
         let taken = bindings(&of(&[("closePane", Some("ctrl-w"))]), Platform::Linux);
         assert!(taken.iter().any(|(id, key)| *id == "closePane" && key == "ctrl-w"));
         assert_eq!(conflict("ctrl-w", "copy", &taken), Some("closePane"));
@@ -508,6 +516,17 @@ mod tests {
             assert_eq!(check(key, "toggleSidebar", &now), Check::Invalid, "{key:?}");
         }
         assert_eq!(check("ctrl-alt", "toggleSidebar", &now), Check::Invalid, "a modifier set has no key");
+    }
+
+    #[test]
+    fn shortcut_add_comment_exists_and_is_not_a_terminal_key() {
+        let entry = ACTIONS.iter().find(|a| a.id == "addComment").expect("addComment is listed");
+        assert_eq!(entry.group, Group::Panes);
+        assert_eq!(entry.label, "Add a comment on the selection");
+        assert_eq!((entry.linux, entry.macos), (Some("ctrl-m"), Some("cmd-m")));
+        assert!(!takes_from_terminal("ctrl-m", "addComment"), "bound only in the preview");
+        assert!(takes_from_terminal("ctrl-m", "closePane"), "Ctrl+M stays the terminal's elsewhere");
+        assert!(takes_from_terminal("m", "addComment"), "a bare key still needs a modifier");
     }
 
     #[test]

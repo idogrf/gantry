@@ -9,17 +9,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use app_core::comment_anchor::{self, anchor_for};
+use app_core::comments::{FileComments, SendBlock};
 use app_core::host_state::HostCard;
 use app_core::pdf_view::{self, AHEAD, Anchor, Direction, PAGE_GAP, PdfLayout, Slot, zoom_step};
 use app_core::preview::{FileKind, TEXT_SIZE_DEFAULT, TabFit, TextDoc, file_name, fit_tabs, kind_of, text_size_step};
 use app_core::preview_zoom::{STEP, WHEEL_STEP_PX, Zoom, wheel_factor};
 use app_core::session_tree::age;
+use app_core::shortcuts::{self, Platform};
 use app_core::split_tree::NodeId;
 use app_core::workspace::DropFile;
 use gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment,
-    ListHorizontalSizingBehavior, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
+    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, Keystroke,
+    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
     ScrollWheelEvent, SharedString, Task, UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::*,
     px, rgb, rgba, svg, uniform_list,
 };
@@ -28,6 +31,8 @@ use protocol::host::HostId;
 use protocol::message::SentFile;
 
 use crate::assets::{CLOSE_ICON, DIRECTION_ICON, EYE_ICON, FILE_ICON, LIST_ICON, OPEN_EXTERNAL_ICON};
+use crate::comment_card::{self, CardLook, CommentCard, card_buttons};
+use crate::field;
 use crate::git_diff_view::size_text;
 use crate::git_scrollbar::{self, Bar, Bars, Extent};
 use crate::hover_card::{self, HoverCard};
@@ -38,6 +43,13 @@ use crate::preview_markdown::{
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::{host_card_element, installed_families, installed_family, pane_font};
 use crate::theme::{RADIUS, RADIUS_SMALL, Theme, UI_FONT, theme};
+
+gpui::actions!(preview, [AddComment]);
+
+/// The binding of a preview-only shortcut (`addComment`), live only while a preview pane is focused.
+pub(crate) fn preview_binding(id: &str, key: &str) -> Option<gpui::KeyBinding> {
+    (id == "addComment").then(|| gpui::KeyBinding::new(key, AddComment, Some("Preview")))
+}
 
 /// The width of a file tab, in UI px.
 pub(crate) const TAB_WIDTH: f32 = 160.0;
@@ -217,6 +229,12 @@ pub(crate) struct PreviewModel {
     pub pdf_pages: HashMap<usize, Arc<RenderImage>>,
     /// The wanted pages of the active PDF whose render failed at the wanted width.
     pub pdf_failed: HashSet<usize>,
+    /// The active markdown file's comments; `None` before its daemon sent them (or not markdown).
+    pub comments: Option<FileComments>,
+    /// Why a Send cannot go now; `None` = it can.
+    pub send_block: Option<SendBlock>,
+    /// A Send reaches a session that holds messages until the user approves them.
+    pub bypass: bool,
 }
 
 /// How long the Undo bar shows after a close.
@@ -259,6 +277,45 @@ pub(crate) enum PreviewEvent {
     /// The PDF pages to render or their width changed (see `PreviewView::pdf_want`, which the workspace reads again
     /// on every renderer tick).
     PdfInView,
+    /// Add a comment on a passage of the active file, sent to the session at once when `send`.
+    AddComment {
+        /// The passage.
+        anchor: comment_anchor::Anchor,
+        /// The comment.
+        text: String,
+        /// Send comment (else Add comment).
+        send: bool,
+    },
+    /// Change the text of an open comment of the active file.
+    #[expect(dead_code, reason = "the comment card's view mode sends it")]
+    EditComment {
+        /// The comment's id.
+        id: String,
+        /// The new text.
+        text: String,
+    },
+    /// Delete an open comment of the active file.
+    #[expect(dead_code, reason = "the comment card's view mode sends it")]
+    DeleteComment(String),
+    /// Make a resolved comment of the active file open again.
+    #[expect(dead_code, reason = "the comment card's view mode sends it")]
+    ReopenComment(String),
+    /// Send the active file's open comments.
+    #[expect(dead_code, reason = "the comment bar sends it")]
+    SendComments,
+}
+
+/// Whether the "Add a comment" chip shows: a markdown file, a released selection with something in it, no card open.
+pub(crate) fn chip_shows(markdown: bool, selection: Option<BlockSelection>, dragging: bool, card_open: bool) -> bool {
+    markdown && !dragging && !card_open && selection.is_some_and(|s| s.anchor != s.head)
+}
+
+/// Where the last release of a markdown selection was: relative to the body, and the list's scroll then (the chip
+/// hides once the list scrolled away from it).
+#[derive(Clone, Copy)]
+struct ChipAt {
+    at: (f32, f32),
+    top: ListOffset,
 }
 
 /// A selection inside one block of a markdown document, as byte offsets into the block's text.
@@ -687,6 +744,14 @@ pub(crate) struct PreviewView {
     pdf: PdfState,
     /// The zoom last set on each open tab's PDF, by tab id (memory only).
     pdf_kept: HashMap<String, KeptPdf>,
+    /// The comment being written, if the card is open.
+    card: Option<CommentCard>,
+    /// Counts the cards opened, so each fades in once.
+    card_gen: u64,
+    /// Where the chip goes, set when a markdown selection is released.
+    chip_at: Option<ChipAt>,
+    /// Counts the releases that showed the chip, so each fades in once.
+    chip_gen: u64,
 }
 
 /// Whether `ch` is zero width and belongs to the character before it: combining marks (accents, Hebrew and Arabic
@@ -794,6 +859,9 @@ impl PreviewView {
                 can_open: false,
                 pdf_pages: HashMap::new(),
                 pdf_failed: HashSet::new(),
+                comments: None,
+                send_block: None,
+                bypass: false,
             },
             scroll: UniformListScrollHandle::new(),
             closed_scroll: ScrollHandle::new(),
@@ -826,6 +894,10 @@ impl PreviewView {
             images_in_view: Vec::new(),
             pdf: PdfState::new(),
             pdf_kept: HashMap::new(),
+            card: None,
+            card_gen: 0,
+            chip_at: None,
+            chip_gen: 0,
         }
     }
 
@@ -844,6 +916,9 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
+            // A comment belongs to the file it was written on.
+            self.card = None;
+            self.chip_at = None;
             // The PDF tab left keeps its zoom and place for when it is shown again.
             if let (Some(id), Content::Pdf { .. }) = (&self.model.active, &self.model.content) {
                 let place = self.pdf.layout.as_ref().map(|layout| place_at(layout, self.pdf.scroll_pos().1));
@@ -1193,6 +1268,119 @@ impl PreviewView {
     /// Whether a markdown selection with something in it exists (a click on a link that ends one does not open it).
     pub(crate) fn md_selecting(&self) -> bool {
         self.md_selection.is_some_and(|s| s.anchor != s.head)
+    }
+
+    /// Open the comment card on the markdown selection (the chip or `addComment`); nothing without a selection or with
+    /// a card already open.
+    pub(crate) fn open_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.card.is_some() {
+            return;
+        }
+        let Content::Markdown(doc) = &self.model.content else { return };
+        let Some(selection) = self.md_selection.filter(|s| s.anchor != s.head) else { return };
+        let blocks: Vec<&str> = doc.blocks.iter().map(|block| block.text.as_str()).collect();
+        if selection.block >= blocks.len() {
+            return;
+        }
+        let anchor = anchor_for(&blocks, selection.block, selection.range());
+        self.card = Some(CommentCard::new(anchor, self.chip_at.map(|chip| chip.at)));
+        self.card_gen += 1;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Add comment, or Send comment with `send`, when that button can be used: the card closes and the selection with
+    /// it.
+    pub(crate) fn submit_card(&mut self, send: bool, cx: &mut Context<Self>) {
+        let Some(card) = &self.card else { return };
+        let buttons = card_buttons(card.field.text(), self.model.send_block.as_ref());
+        if !(if send { buttons.send } else { buttons.add }) {
+            return;
+        }
+        let Some(card) = self.card.take() else { return };
+        cx.emit(PreviewEvent::AddComment { anchor: card.anchor, text: card.field.text().trim().to_string(), send });
+        self.md_selection = None;
+        self.chip_at = None;
+        cx.notify();
+    }
+
+    /// A press at byte `offset` of the card's field, with `clicks` clicks.
+    pub(crate) fn press_card_field(&mut self, offset: usize, clicks: usize, cx: &mut Context<Self>) {
+        if let Some(card) = self.card.as_mut() {
+            card.field.press(offset, clicks);
+            cx.notify();
+        }
+    }
+
+    /// A key while the card is open: Esc closes it, Ctrl+Enter (Cmd on macOS) sends, Enter starts a new line, a paste
+    /// keeps its line breaks, anything else edits the field. False when the card did not take the key.
+    fn card_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(card) = self.card.as_mut() else { return false };
+        let m = keystroke.modifiers;
+        let plain = !(m.control || m.alt || m.platform);
+        match keystroke.key.as_str() {
+            "escape" if !m.modified() => self.card = None,
+            "enter" if m == Modifiers::secondary_key() => self.submit_card(true, cx),
+            "enter" if plain => card.field.insert_lines("\n"),
+            "v" if m == Modifiers::secondary_key() => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    card.field.insert_lines(&text);
+                }
+            }
+            _ => {
+                if !field::edit(&mut card.field, keystroke, cx) {
+                    return false;
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// The left button went up at `position`: a markdown selection with something in it shows the chip there.
+    fn note_release(&mut self, position: Point<Pixels>) {
+        if self.card.is_some() {
+            return;
+        }
+        if !matches!(self.model.content, Content::Markdown(_)) || !self.md_selecting() {
+            self.chip_at = None;
+            return;
+        }
+        let origin = self.md_list.viewport_bounds().origin;
+        let at = (f32::from(position.x - origin.x), f32::from(position.y - origin.y));
+        self.chip_at = Some(ChipAt { at, top: self.md_list.logical_scroll_top() });
+        self.chip_gen += 1;
+    }
+
+    /// The comment card, or the chip under a released selection (hidden once the list scrolled), over the markdown
+    /// body.
+    fn comment_overlay(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let bounds = self.md_list.viewport_bounds();
+        let area = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let settings = cx.global::<SettingsStore>().settings();
+        let animate = settings.animate_ui && window.is_window_active();
+        if let Some(card) = &self.card {
+            let look = CardLook {
+                origin: comment_card::card_place(card.at, area, theme.ui_scale),
+                buttons: card_buttons(card.field.text(), self.model.send_block.as_ref()),
+                bypass: self.model.bypass,
+                focused: self.focus_handle.is_focused(window),
+                right_to_left: settings.window.right_to_left,
+                generation: self.card_gen,
+                animate,
+            };
+            return Some(comment_card::card(card, look, theme, cx));
+        }
+        let top = self.md_list.logical_scroll_top();
+        let chip = self
+            .chip_at
+            .filter(|chip| (chip.top.item_ix, chip.top.offset_in_item) == (top.item_ix, top.offset_in_item))?;
+        if !chip_shows(true, self.md_selection, self.dragging, false) {
+            return None;
+        }
+        let key = shortcuts::current("addComment", &settings.shortcuts, Platform::current());
+        let origin = comment_card::chip_place(chip.at, area, theme.ui_scale);
+        Some(comment_card::chip(origin, key.as_deref(), self.chip_gen, animate, theme, cx))
     }
 
     /// A press or drag on the text of markdown block `block`, at byte `offset` of it.
@@ -2356,6 +2544,7 @@ impl PreviewView {
             }
             Content::Loading => div().size_full().into_any_element(),
             Content::Markdown(_) => {
+                let overlay = self.comment_overlay(theme, window, cx);
                 let view = cx.entity();
                 let room = theme.ui(BAR_ROOM);
                 let theme = scaled.clone();
@@ -2373,6 +2562,7 @@ impl PreviewView {
                         ),
                     )
                     .children(bars)
+                    .children(overlay)
                     // Paints after the list laid out its rows, so the frame's images are complete.
                     .child(
                         canvas(move |_, _, cx| after.update(cx, |this, cx| this.sync_images(cx)), |_, _, _, _| {})
@@ -2666,7 +2856,7 @@ pub(crate) fn keep_flip(old_active: Option<&str>, new_active: Option<&str>) -> b
 }
 
 /// A hover card with only a title.
-fn plain_card(title: &str) -> HoverCard {
+pub(crate) fn plain_card(title: &str) -> HoverCard {
     HoverCard {
         title: title.to_string(),
         status: None,
@@ -2713,7 +2903,12 @@ impl Render for PreviewView {
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &AddComment, window, cx| this.open_card(window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.card_key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let key = &event.keystroke;
                 let ctrl_only =
                     key.modifiers.control && !key.modifiers.shift && !key.modifiers.alt && !key.modifiers.platform;
@@ -2765,15 +2960,17 @@ impl Render for PreviewView {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     this.end_drag();
+                    this.note_release(event.position);
                     cx.notify();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     this.end_drag();
+                    this.note_release(event.position);
                     cx.notify();
                 }),
             )
@@ -2949,6 +3146,18 @@ mod tests {
         assert!(!keep_flip(Some("a.md"), None));
         assert!(!keep_flip(None, Some("a.md")));
         assert!(!keep_flip(None, None));
+    }
+
+    #[test]
+    fn chip_shows_only_for_nonempty_markdown_selection() {
+        let sel = |anchor, head| Some(BlockSelection { block: 1, anchor, head });
+        assert!(chip_shows(true, sel(2, 9), false, false), "a released selection in markdown");
+        assert!(chip_shows(true, sel(9, 2), false, false), "either direction");
+        assert!(!chip_shows(true, sel(4, 4), false, false), "a caret is not a selection");
+        assert!(!chip_shows(true, None, false, false), "no selection");
+        assert!(!chip_shows(false, sel(2, 9), false, false), "not markdown");
+        assert!(!chip_shows(true, sel(2, 9), true, false), "still dragging");
+        assert!(!chip_shows(true, sel(2, 9), false, true), "the card is open");
     }
 
     #[test]

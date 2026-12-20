@@ -3,6 +3,7 @@
 pub mod askpass;
 pub mod bridge;
 pub mod client;
+pub mod comments;
 pub mod containers;
 pub mod git;
 pub mod launch;

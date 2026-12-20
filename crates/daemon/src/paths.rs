@@ -48,6 +48,8 @@ pub struct Paths {
     pub containers_file: PathBuf,
     /// Conversation search index (daemon-owned, beside the layout).
     pub search_dir: PathBuf,
+    /// Review comments on previewed files (daemon-owned, beside the layout).
+    pub comments_dir: PathBuf,
     /// Where pasted images are saved (beside the socket).
     pub paste_dir: PathBuf,
     /// The Claude Code plugin folder preview panes load (daemon-owned, beside the layout).
@@ -112,6 +114,7 @@ impl Paths {
         let socket = SocketLocation::Pipe(format!("gantry-{profile}-{unique}"));
         let containers_file = layout_file.with_file_name("containers.json");
         let search_dir = layout_file.with_file_name("search");
+        let comments_dir = layout_file.with_file_name("comments");
         let paste_dir = runtime_dir.join("paste");
         let plugin_dir = layout_file.with_file_name("claude-plugin");
         Paths {
@@ -122,6 +125,7 @@ impl Paths {
             layout_file,
             containers_file,
             search_dir,
+            comments_dir,
             paste_dir,
             plugin_dir,
             settings_file,

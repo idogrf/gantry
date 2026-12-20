@@ -52,6 +52,8 @@ pub(crate) struct RowState {
     pub selection: Option<BlockSelection>,
     /// Where the file's comments are in the document (highlights and margin markers).
     pub placed: Rc<Vec<Placed>>,
+    /// The ids of the comments whose card is open: their passages stand out.
+    pub focused: Rc<Vec<String>>,
     /// Rows keep a column on their outer side for the margin markers (the file has comments).
     pub margin: bool,
 }
@@ -87,12 +89,27 @@ pub(crate) struct CommentMark {
     pub underline: UnderlineStyle,
 }
 
-/// The marks of the comments found in block `block`.
-pub(crate) fn comment_marks(placed: &[Placed], block: usize, theme: &Theme) -> Vec<CommentMark> {
-    highlights(placed, block)
+/// How strongly a comment whose card is open fills its passage with its state's color.
+const FOCUS_FILL: f32 = 0.42;
+
+/// The marks of the comments found in block `block`; the ones in `focused` (their card is open) get a strong fill in
+/// their state's color, resolved ones too, and come last so they win over a mark they overlap.
+pub(crate) fn comment_marks(placed: &[Placed], block: usize, focused: &[String], theme: &Theme) -> Vec<CommentMark> {
+    let (mut plain, focus): (Vec<_>, Vec<_>) =
+        highlights(placed, block).into_iter().partition(|(_, _, id)| !focused.iter().any(|f| f == id));
+    plain.extend(focus);
+    plain
         .into_iter()
-        .map(|(range, state, _)| {
+        .map(|(range, state, id)| {
             let resolved = state == CommentState::Resolved;
+            if focused.iter().any(|f| f == id) {
+                let color = state_color(state, theme);
+                return CommentMark {
+                    range,
+                    background: Some(hsla(mix(color, theme.tokens.terminal, FOCUS_FILL))),
+                    underline: UnderlineStyle { thickness: px(2.), color: Some(hsla(color)), wavy: false },
+                };
+            }
             CommentMark {
                 range,
                 background: (!resolved).then(|| hsla(mix(theme.tokens.accent, theme.tokens.terminal, 0.18))),
@@ -740,7 +757,7 @@ fn text_block(
     let code = pane_font(Some(&state.code_font));
     let selected = state.selection.filter(|s| s.block == block_ix).map(|s| s.range());
     let hit = block_hit(cx.entity(), block_ix);
-    let marks = comment_marks(&state.placed, block_ix, theme);
+    let marks = comment_marks(&state.placed, block_ix, &state.focused, theme);
     if let Some(rtl) = &block.rtl {
         let words = match text_route(state.rtl, true) {
             Route::Display => &rtl.visual,
@@ -1249,7 +1266,7 @@ fn code_row(
     };
     let selection = state.selection.filter(|s| s.block == block_ix).map(|s| s.range());
     let hit = block_hit(cx.entity(), block_ix);
-    let marks = comment_marks(&state.placed, block_ix, theme);
+    let marks = comment_marks(&state.placed, block_ix, &state.focused, theme);
     let body = text.split('\n').enumerate().map(|(n, line)| {
         let spans: Vec<(Range<usize>, Token)> = highlights
             .map(|h| h.line(lines.start + n).iter().map(|s| (s.range.clone(), s.token)).collect())
@@ -1511,7 +1528,7 @@ mod tests {
             Placed { id: "c4".into(), state: CommentState::Open, found: Found::Lost },
             Placed { id: "c5".into(), state: CommentState::Open, found: Found::At { block: 1, range: 0..1 } },
         ];
-        let marks = comment_marks(&placed, 0, &theme);
+        let marks = comment_marks(&placed, 0, &[], &theme);
         assert_eq!(marks.len(), 3, "only block 0's found comments");
         assert!(marks[0].background.is_some() && marks[1].background.is_some());
         assert_eq!(marks[2].background, None, "a resolved passage loses its fill");
@@ -1521,6 +1538,36 @@ mod tests {
         assert_eq!(starts(&runs), [0, 2, 4]);
         assert_eq!(runs[0].underline.and_then(|u| u.color), Some(hsla(theme.tokens.accent)));
         assert_eq!(runs[1].underline.and_then(|u| u.color), Some(hsla(state_color(CommentState::Sent, &theme))));
+    }
+
+    #[test]
+    fn an_open_card_makes_its_passage_stand_out_on_top() {
+        let theme = theme();
+        let placed = vec![
+            Placed { id: "c1".into(), state: CommentState::Resolved, found: Found::At { block: 0, range: 0..4 } },
+            Placed { id: "c2".into(), state: CommentState::Open, found: Found::At { block: 0, range: 2..6 } },
+        ];
+        let marks = comment_marks(&placed, 0, &["c1".to_string()], &theme);
+        let done = state_color(CommentState::Resolved, &theme);
+        assert_eq!(marks.last().map(|m| m.range.clone()), Some(0..4), "the focused mark comes last");
+        assert_eq!(
+            marks[1].background,
+            Some(hsla(mix(done, theme.tokens.terminal, FOCUS_FILL))),
+            "resolved gets a fill"
+        );
+        let (runs, _) = runs_of("abcdef", None);
+        let runs = paint_marks(runs, &marks);
+        let fill = Some(hsla(mix(done, theme.tokens.terminal, FOCUS_FILL)));
+        assert_eq!(runs.iter().find(|r| r.len > 0).and_then(|r| r.background_color), fill);
+        let overlap: Vec<_> = runs
+            .iter()
+            .scan(0, |at, r| {
+                let start = *at;
+                *at += r.len;
+                Some((start, r))
+            })
+            .collect();
+        assert_eq!(overlap.iter().find(|(start, _)| *start == 2).and_then(|(_, r)| r.background_color), fill);
     }
 
     #[test]

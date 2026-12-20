@@ -1317,6 +1317,7 @@ impl PreviewView {
             selection: self.md_selection,
             char_px: look.char_px,
             placed: self.placed.clone(),
+            focused: Rc::new(self.focused_comments()),
             margin: look.margin,
         };
         preview_markdown::row(&doc, ix, &state, theme, cx)
@@ -1475,6 +1476,15 @@ impl PreviewView {
     /// Whether the markdown rows keep a column for margin markers: a comment of the file is found in the document.
     fn has_margin(&self) -> bool {
         self.placed.iter().any(|placed| matches!(placed.found, Found::At { .. }))
+    }
+
+    /// The ids of the comments whose card is open (the comments card, or the card editing one).
+    fn focused_comments(&self) -> Vec<String> {
+        match (&self.viewing, self.card.as_ref().and_then(|card| card.editing.clone())) {
+            (_, Some(id)) => vec![id],
+            (Some(viewing), None) => viewing.ids.clone(),
+            (None, None) => Vec::new(),
+        }
     }
 
     /// Show the comments card for `ids` at the window point `position`.

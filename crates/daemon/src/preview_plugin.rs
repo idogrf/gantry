@@ -29,10 +29,18 @@ pub fn write_plugin(dir: &Path, exe: &Path, data: &Path) -> io::Result<()> {
     let mcp = json!({"mcpServers": {"preview": {"command": exe.to_string_lossy(), "args": ["preview-mcp"]}}});
     write_if_changed(&dir.join(".claude-plugin").join("plugin.json"), &manifest.to_string())?;
     write_if_changed(&dir.join(".mcp.json"), &mcp.to_string())?;
-    let command =
-        format!("{} claude-hook session-start --data {}", exe.display(), data.join("claude-sockets").display());
+    let command = format!(
+        "{} claude-hook session-start --data {}",
+        shell_quote(&exe.to_string_lossy()),
+        shell_quote(&data.join("claude-sockets").to_string_lossy())
+    );
     let hooks = json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": command}]}]}});
     write_if_changed(&dir.join("hooks").join("hooks.json"), &hooks.to_string())
+}
+
+/// `text` as one POSIX shell word: single quotes, an embedded `'` written as `'\''`.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
@@ -154,8 +162,25 @@ mod tests {
             hooks,
             json!({"hooks": {"SessionStart": [{"hooks": [{
                 "type": "command",
-                "command": "/opt/gantryd claude-hook session-start --data /d/default/claude-sockets",
+                "command": "'/opt/gantryd' claude-hook session-start --data '/d/default/claude-sockets'",
             }]}]}})
+        );
+    }
+
+    #[test]
+    fn the_hook_command_quotes_paths_with_spaces_and_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plugin(
+            dir.path(),
+            Path::new("/Apps/My Gantry/gantryd"),
+            Path::new("/Users/o'neil/Application Support/g"),
+        )
+        .unwrap();
+        let hooks: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("hooks/hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "'/Apps/My Gantry/gantryd' claude-hook session-start --data '/Users/o'\\''neil/Application Support/g/claude-sockets'"
         );
     }
 

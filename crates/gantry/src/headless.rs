@@ -79,7 +79,7 @@ fn preview_mcp_main() -> ExitCode {
 /// `gantry claude-hook session-start --data <dir>`: run by Claude Code's `SessionStart` hook to record the session's
 /// messaging socket. It never prints and always exits 0, so a hook can never disturb Claude.
 fn claude_hook_main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(2).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
     if let [event, flag, dir] = &args[..]
         && event == "session-start"
         && flag == "--data"

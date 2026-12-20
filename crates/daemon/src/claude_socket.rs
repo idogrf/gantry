@@ -47,12 +47,14 @@ pub fn write_record(dir: &Path, session: &str, record: &SocketRecord) -> io::Res
     std::fs::rename(temp, path)
 }
 
-/// The socket of `session`: the record its hook wrote, else (Linux) the path Claude Code uses for process `pid`.
+/// The socket of `session`: the record its hook wrote, else (Linux) the path Claude Code uses for process `pid`. With
+/// a `pid` given, a record of another process (a stale one) is not used.
 pub fn socket_for(dir: &Path, session: &str, pid: Option<u32>) -> Option<SocketRecord> {
     let recorded = record_path(dir, session)
         .ok()
         .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<SocketRecord>(&bytes).ok());
+        .and_then(|bytes| serde_json::from_slice::<SocketRecord>(&bytes).ok())
+        .filter(|record| pid.is_none_or(|pid| record.pid == pid));
     recorded.or_else(|| derived(pid?))
 }
 
@@ -84,6 +86,18 @@ pub fn compose(path: &Path, comments: &[Comment]) -> String {
 /// close. Fails when the socket is missing or refuses, or does not take the bytes within `timeout`.
 #[cfg(unix)]
 pub fn send(record: &SocketRecord, text: &str, timeout: Duration) -> io::Result<()> {
+    // A connect to a stopped process can block on a full backlog, so the whole send runs on a helper thread that is
+    // given up on after `timeout`.
+    let (record, text) = (record.clone(), text.to_owned());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(send_now(&record, &text, timeout));
+    });
+    rx.recv_timeout(timeout).unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+}
+
+#[cfg(unix)]
+fn send_now(record: &SocketRecord, text: &str, timeout: Duration) -> io::Result<()> {
     let mut stream = std::os::unix::net::UnixStream::connect(&record.socket)?;
     stream.set_write_timeout(Some(timeout))?;
     let mut bytes = Vec::new();
@@ -207,7 +221,11 @@ Address each, then call resolve_comment with its id and a one-line note of what 
         let reader = read_lines(UnixListener::bind(&socket).unwrap());
         send(&SocketRecord { socket, token: None, pid: 1 }, "hi", Duration::from_secs(2)).unwrap();
         let lines = reader.join().unwrap();
-        assert_eq!(lines, vec![r#"{"message":{"content":"hi","role":"user"},"type":"user"}"#.to_string()]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&lines[0]).unwrap(),
+            json!({"type": "user", "message": {"role": "user", "content": "hi"}})
+        );
     }
 
     #[test]
@@ -233,7 +251,10 @@ Address each, then call resolve_comment with its id and a one-line note of what 
         let dir = tempfile::tempdir().unwrap();
         let record = SocketRecord { socket: "/elsewhere.sock".into(), token: None, pid: 9 };
         write_record(dir.path(), "s1", &record).unwrap();
-        assert_eq!(socket_for(dir.path(), "s1", Some(4_000_000)), Some(record));
+        assert_eq!(socket_for(dir.path(), "s1", Some(9)), Some(record.clone()));
+        assert_eq!(socket_for(dir.path(), "s1", None), Some(record));
+        // A record of another process is stale: not used.
+        assert_eq!(socket_for(dir.path(), "s1", Some(4_000_000)), None);
         assert_eq!(socket_for(dir.path(), "s2", Some(4_000_000)), None);
         assert_eq!(socket_for(dir.path(), "s2", None), None);
     }

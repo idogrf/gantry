@@ -515,7 +515,11 @@ const COMMENT_LIST_WIDTH: f32 = 440.0;
 /// About how much of a comments list row is not its text (padding, gap, state pill), in px at UI scale 1.
 const LIST_ROW_CHROME: f32 = 110.0;
 
-/// The comments card shown for a clicked highlight or margin marker.
+/// Where a list row's comments card opens, in px at UI scale 1 from the body's top left: under the first line of the
+/// block scrolled to the top.
+const LIST_CARD_AT: (f32, f32) = (48.0, 30.0);
+
+/// The comments card shown for a clicked highlight, margin marker or list row.
 struct Viewing {
     /// The comments it shows, oldest first.
     ids: Vec<String>,
@@ -1651,7 +1655,7 @@ impl PreviewView {
         // The row's padding, gap and state pill come off the text's width.
         let text_width = (f32::from(width) / theme.ui_scale - LIST_ROW_CHROME).max(0.0);
         let items = rows.into_iter().enumerate().map(|(n, row)| {
-            let ListRow { state, text, quote, block, .. } = row;
+            let ListRow { id, state, text, quote, block } = row;
             let place = match block {
                 Some(_) => div().child(bidi_label(&format!("“{}”", comment_card::one_line(&quote)), label_rtl)),
                 None => div().italic().child(PASSAGE_CHANGED),
@@ -1667,7 +1671,7 @@ impl PreviewView {
                     el.cursor_pointer().hover(|style| style.bg(rgb(theme.tokens.surface))).on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(block) = block {
-                                this.scroll_to_block(block, cx);
+                                this.go_to_comment(block, id.clone(), cx);
                             }
                         },
                     ))
@@ -1757,6 +1761,18 @@ impl PreviewView {
         self.md_list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
         self.list_open = false;
         cx.notify();
+    }
+
+    /// A list row was clicked: scroll comment `id`'s `block` to the top and open its comments card under the block's
+    /// first line (unless a comment is being written).
+    fn go_to_comment(&mut self, block: usize, id: String, cx: &mut Context<Self>) {
+        self.scroll_to_block(block, cx);
+        if self.card.is_none() {
+            let scale = cx.global::<Theme>().ui_scale;
+            self.chip_at = None;
+            self.viewing = Some(Viewing { ids: vec![id], at: (LIST_CARD_AT.0 * scale, LIST_CARD_AT.1 * scale) });
+            self.view_gen += 1;
+        }
     }
 
     /// The comment card, or the chip under a released selection (hidden once the list scrolled), over the markdown

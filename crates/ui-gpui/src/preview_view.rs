@@ -300,6 +300,8 @@ pub(crate) enum PreviewEvent {
     DeleteComment(String),
     /// Make a resolved comment of the active file open again.
     ReopenComment(String),
+    /// Delete the active file's open and resolved comments (after a confirm).
+    DeleteAllComments,
     /// Send the active file's open comments.
     SendComments,
 }
@@ -1688,12 +1690,32 @@ impl PreviewView {
                         .child(place.text_xs().text_color(rgb(theme.tokens.muted)).truncate()),
                 )
         });
+        let can_delete =
+            !file.deletable_ids().is_empty() && !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add);
+        let delete_all = can_delete.then(|| {
+            div()
+                .id("comments-delete-all")
+                .mt(theme.ui(4.))
+                .px(theme.ui(9.))
+                .h(theme.ui(22.))
+                .flex()
+                .items_center()
+                .rounded(px(RADIUS_SMALL))
+                .border_1()
+                .border_color(rgb(theme.tokens.line))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.tokens.danger))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::DeleteAllComments)))
+                .child("Delete all")
+        });
         let toggle = (resolved > 0).then(|| {
             let label =
                 if self.show_resolved { "Hide resolved".to_string() } else { format!("Show resolved ({resolved})") };
             div()
                 .id("comments-show-resolved")
-                .mx(theme.ui(12.))
                 .mt(theme.ui(4.))
                 .px(theme.ui(9.))
                 .h(theme.ui(22.))
@@ -1737,7 +1759,18 @@ impl PreviewView {
             )
             .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
             .children(items)
-            .children(toggle);
+            .when(toggle.is_some() || delete_all.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(theme.ui(12.))
+                        .children(toggle)
+                        .child(div().flex_1())
+                        .children(delete_all),
+                )
+            });
         Some(
             div()
                 .absolute()

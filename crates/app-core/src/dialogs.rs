@@ -222,6 +222,27 @@ pub fn pause_session(title: &str, busy: bool) -> DialogSpec {
     spec
 }
 
+/// Delete all `count` deletable comments (open and resolved) of the file named `file`; `sent` = how many sent ones
+/// stay. The answer 1 deletes.
+pub fn delete_comments(file: &str, count: usize, sent: usize) -> DialogSpec {
+    let noun = if count == 1 { "comment" } else { "comments" };
+    let mut detail = format!("The open and resolved comments on {file} will be removed. This can't be undone.");
+    if sent > 0 {
+        let verb = if sent == 1 { "comment waiting on Claude stays" } else { "comments waiting on Claude stay" };
+        detail.push_str(&format!(" {sent} sent {verb}."));
+    }
+    spec(
+        format!("Delete {count} {noun}?"),
+        Some(detail),
+        Layout::Pills,
+        vec![
+            choice("Cancel", None, ChoiceStyle::Cancel, true),
+            choice(&format!("Delete {noun}"), None, ChoiceStyle::Danger, false),
+        ],
+        0,
+    )
+}
+
 /// Rename a running Claude session, which restarts it; `busy` = Claude is working on a turn.
 pub fn rename_session(busy: bool) -> DialogSpec {
     let mut detail = "Claude restarts in this pane and the conversation continues under the new name.".to_string();
@@ -799,6 +820,29 @@ mod tests {
         let b = pane_bar(&BarState::Exited(None), false);
         assert_eq!((b.status.as_str(), b.tone), ("Ended while Gantry was closed", BarTone::Neutral));
         assert_eq!(pane_bar(&BarState::Exited(None), true).title, "Claude session ended");
+    }
+
+    #[test]
+    fn delete_comments_copy() {
+        let d = delete_comments("plan.md", 3, 1);
+        assert_eq!(d.title, "Delete 3 comments?");
+        assert_eq!(
+            d.detail.as_deref(),
+            Some(
+                "The open and resolved comments on plan.md will be removed. This can't be undone. \
+                 1 sent comment waiting on Claude stays."
+            )
+        );
+        assert_eq!(labels(&d), ["Cancel", "Delete comments"]);
+        assert_eq!(styles(&d), [ChoiceStyle::Cancel, ChoiceStyle::Danger]);
+        assert_eq!((focus(&d), d.escape), (0, 0), "Enter and Esc both cancel");
+        let one = delete_comments("plan.md", 1, 0);
+        assert_eq!(one.title, "Delete 1 comment?");
+        assert_eq!(labels(&one), ["Cancel", "Delete comment"]);
+        assert_eq!(
+            one.detail.as_deref(),
+            Some("The open and resolved comments on plan.md will be removed. This can't be undone.")
+        );
     }
 
     #[test]

@@ -8,14 +8,15 @@ use std::path::PathBuf;
 use app_core::attention::AlertKind;
 use app_core::comment_anchor::Anchor;
 use app_core::comments::{FileComments, SendBlock, bypass_warning, new_comment, send_target, watch_paths};
+use app_core::dialogs;
 use app_core::preview::{FileKind, kind_of};
 use app_core::split_tree::NodeId;
 use gpui::{App, Context, Window};
 use protocol::comments::Comment;
 use protocol::host::HostId;
 
-use super::WorkspaceView;
 use super::preview::watch_changes;
+use super::{DialogAction, WorkspaceView};
 use crate::settings_store::SettingsStore;
 
 impl WorkspaceView {
@@ -229,6 +230,19 @@ impl WorkspaceView {
         {
             client.delete_comment(&path, id);
         }
+    }
+
+    /// Ask before deleting the open and resolved comments of preview `leaf`'s active file (Delete all in the list).
+    pub(super) fn confirm_delete_all(&mut self, leaf: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, path)) = self.comment_file(leaf, cx) else { return };
+        let Some(file) = self.file_comments(leaf, cx) else { return };
+        let ids = file.deletable_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let name = std::path::Path::new(&path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+        let spec = dialogs::delete_comments(&name, ids.len(), file.sent_count());
+        self.open_dialog(spec, DialogAction::DeleteComments { leaf, ids }, window, cx);
     }
 
     /// A Send that could not go out: the error pop-up with the block's reason.

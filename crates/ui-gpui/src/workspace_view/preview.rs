@@ -1521,6 +1521,7 @@ impl WorkspaceView {
             PreviewEvent::EditComment { id, text } => self.edit_comment(leaf, id, text, cx),
             PreviewEvent::DeleteComment(id) => self.delete_comment(leaf, id, cx),
             PreviewEvent::ReopenComment(id) => self.reopen_comment(leaf, id, cx),
+            PreviewEvent::DeleteAllComments => self.confirm_delete_all(leaf, window, cx),
             PreviewEvent::SendComments => self.send_comments(leaf, window, cx),
         }
     }

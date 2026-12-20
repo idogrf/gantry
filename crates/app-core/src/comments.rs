@@ -39,6 +39,11 @@ impl FileComments {
         self.count(CommentState::Sent)
     }
 
+    /// The ids of the comments Delete all removes: the open and resolved ones (a sent one waits on Claude).
+    pub fn deletable_ids(&self) -> Vec<String> {
+        self.comments.iter().filter(|c| c.state != CommentState::Sent).map(|c| c.id.clone()).collect()
+    }
+
     /// Comments Claude resolved.
     pub fn resolved_count(&self) -> usize {
         self.count(CommentState::Resolved)
@@ -401,6 +406,19 @@ mod tests {
         let after = vec![old, now];
         let ids: Vec<_> = before.resolved_now(&after).map(|c| c.session.as_deref()).collect();
         assert_eq!(ids, [Some("now")]);
+    }
+
+    #[test]
+    fn delete_all_takes_open_and_resolved_not_sent() {
+        let file = FileComments {
+            comments: vec![
+                comment("c1", CommentState::Open),
+                comment("c2", CommentState::Sent),
+                comment("c3", CommentState::Resolved),
+            ],
+        };
+        assert_eq!(file.deletable_ids(), ["c1", "c3"]);
+        assert!(FileComments::default().deletable_ids().is_empty());
     }
 
     #[test]

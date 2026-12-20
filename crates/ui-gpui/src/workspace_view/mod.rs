@@ -142,6 +142,8 @@ pub(super) enum DialogAction {
     RenameSession { leaf: NodeId, name: String },
     /// Pause the Claude pane `leaf`: 1 marks it paused and stops its process.
     Pause { leaf: NodeId },
+    /// Delete comments `ids` of preview `leaf`'s active file: 1 deletes them.
+    DeleteComments { leaf: NodeId, ids: Vec<String> },
     /// Restart the Claude pane `leaf` with Chrome (`on`) or without: 0 sets it for the session and restarts the pane.
     ChromeRestart { leaf: NodeId, on: bool },
     /// A notice: nothing to do with the answer.

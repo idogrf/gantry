@@ -424,7 +424,7 @@ pub enum ClientMessage {
         /// The comment's id.
         id: String,
     },
-    /// Delete an open comment; answered by `Comments`.
+    /// Delete an open or resolved comment (never a sent one); answered by `Comments`.
     DeleteComment {
         /// The commented file.
         path: String,

@@ -464,7 +464,8 @@ pub(crate) struct ThreadLook {
 }
 
 /// The card of the comments on a passage or a block (a highlight or a margin marker was clicked), oldest first: each
-/// with its time and state tag, its text, Claude's note when resolved, and Edit and Delete (open) or Reopen (resolved).
+/// with its time and state tag, its text, Claude's note when resolved, and Edit and Delete (open) or Reopen and Delete
+/// (resolved).
 pub(crate) fn thread(
     comments: &[&Comment],
     look: ThreadLook,
@@ -494,10 +495,15 @@ pub(crate) fn thread(
                 ]
             }
             CommentState::Resolved => {
-                let id = comment.id.clone();
+                let (id, delete) = (comment.id.clone(), comment.id.clone());
                 vec![
                     small_button(("comment-reopen", n), "Reopen", look.can_change, theme).when(look.can_change, |el| {
                         el.on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::ReopenComment(id.clone()))))
+                    }),
+                    small_button(("comment-delete", n), "Delete", look.can_change, theme).when(look.can_change, |el| {
+                        el.on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::DeleteComment(delete.clone()))),
+                        )
                     }),
                 ]
             }

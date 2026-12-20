@@ -136,11 +136,11 @@ impl CommentStore {
         })
     }
 
-    /// Delete an open comment. The file goes with the last comment.
+    /// Delete an open or resolved comment (a sent one waits on Claude). The file goes with the last comment.
     pub fn delete(&self, path: &Path, id: &str) -> Result<(), CommentError> {
         self.change(path, |stored| {
             let index = stored.comments.iter().position(|c| c.id == id).ok_or(CommentError::NoSuchComment)?;
-            if stored.comments[index].state != CommentState::Open {
+            if stored.comments[index].state == CommentState::Sent {
                 return Err(CommentError::NotOpen);
             }
             stored.comments.remove(index);
@@ -220,16 +220,20 @@ mod tests {
     }
 
     #[test]
-    fn delete_only_open() {
+    fn delete_open_and_resolved_not_sent() {
         let (_dir, store) = store();
         let path = Path::new(FILE);
         store.add(path, new("one"), 1).unwrap();
         store.add(path, new("two"), 1).unwrap();
-        store.mark_sent(path, &["c1".to_string()], Some("s"), 2).unwrap();
+        store.add(path, new("three"), 1).unwrap();
+        store.mark_sent(path, &["c1".to_string(), "c3".to_string()], Some("s"), 2).unwrap();
+        store.resolve(path, "c3", "done", 3).unwrap();
         assert!(matches!(store.delete(path, "c1"), Err(CommentError::NotOpen)));
         assert!(matches!(store.delete(path, "c9"), Err(CommentError::NoSuchComment)));
         store.delete(path, "c2").unwrap();
-        assert_eq!(store.load(path).unwrap().len(), 1);
+        store.delete(path, "c3").unwrap();
+        let left: Vec<_> = store.load(path).unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(left, ["c1"]);
     }
 
     #[test]

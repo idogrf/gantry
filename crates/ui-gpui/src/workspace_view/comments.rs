@@ -222,7 +222,7 @@ impl WorkspaceView {
         }
     }
 
-    /// Delete open comment `id` of preview `leaf`'s active file.
+    /// Delete open or resolved comment `id` of preview `leaf`'s active file.
     pub(super) fn delete_comment(&mut self, leaf: NodeId, id: &str, cx: &mut Context<Self>) {
         if let Some((host, path)) = self.comment_file(leaf, cx)
             && let Some(client) = self.client(&host)

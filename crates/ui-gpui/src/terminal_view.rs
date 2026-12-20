@@ -640,7 +640,13 @@ impl TerminalView {
         {
             match link.target {
                 Target::Url(url) => cx.open_url(&url),
-                Target::Path(path) => cx.emit(PaneEvent::OpenPath(path)),
+                Target::Path(path) => {
+                    // The file usually opens in a pane that takes the focus, so this one never hears the
+                    // modifier's release: drop the underline now.
+                    self.hovered_link = None;
+                    cx.notify();
+                    cx.emit(PaneEvent::OpenPath(path));
+                }
             }
             return;
         }

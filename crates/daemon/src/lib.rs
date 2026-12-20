@@ -4,6 +4,7 @@ pub mod askpass;
 pub mod bridge;
 pub mod claude_socket;
 pub mod client;
+pub mod comment_watch;
 pub mod comments;
 pub mod containers;
 pub mod git;

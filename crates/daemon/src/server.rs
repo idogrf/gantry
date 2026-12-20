@@ -13,13 +13,17 @@ use claude_index::host::LocalHost;
 use claude_index::host::{Marked, in_container, processes_with_env};
 use claude_index::index::{IndexState, SessionRecord};
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
+use protocol::comments::{Comment, CommentState, NewComment};
 use protocol::frame::{Frame, read_frame, write_frame};
 use protocol::message::{
     ClientMessage, ContainerChoice, DaemonMessage, ImageFormat, PROTOCOL_VERSION, PaneId, PaneInfo, SentFile,
-    SessionInfo, SpawnRequest, TakeOverOutcome, claude_session,
+    SessionInfo, SessionState, SpawnRequest, TakeOverOutcome, claude_session,
 };
 use tokio::sync::Notify;
 
+use crate::claude_socket;
+use crate::comment_watch::{CommentWatch, comment_path};
+use crate::comments::{CommentError, CommentStore};
 use crate::containers::{self, PANE_MARKER, Registry, marker};
 use crate::outbox::Outbox;
 use crate::paste_image;
@@ -40,6 +44,8 @@ const EXIT_DRAIN: Duration = Duration::from_millis(300);
 const DOCKER_RETRY: Duration = Duration::from_secs(30);
 /// How long `claude --version` may take before the preview flags are left out.
 const CLAUDE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a send of comments to Claude's messaging socket may take.
+const COMMENT_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// Least time between Docker lookups caused by container ids the registry does not know.
 const UNKNOWN_CONTAINER_REFRESH: Duration = Duration::from_secs(10);
 
@@ -63,6 +69,10 @@ pub struct ServerOptions {
     pub paste_dir: Option<PathBuf>,
     /// The Claude Code plugin folder preview panes load; `None` never adds the preview flags.
     pub plugin_dir: Option<PathBuf>,
+    /// Where the review comments of previewed files are kept.
+    pub comments_dir: PathBuf,
+    /// Where the plugin's hook records each Claude session's messaging socket.
+    pub sockets_dir: PathBuf,
 }
 
 struct Pane {
@@ -125,6 +135,10 @@ struct State {
     sent_files: HashMap<String, Vec<SentFile>>,
     /// The sessions the GUI asked to watch (its latest `WatchSentFiles`).
     watch_requested: HashSet<String>,
+    /// The files whose comments the GUI shows (its latest `WatchComments`).
+    comment_paths: HashSet<String>,
+    /// Counts `WatchComments` messages: a new one sends every watched file's comments again.
+    comment_watch_epoch: u64,
     /// This daemon's instance id (the prefix of its panes' `GANTRY_PANE` markers).
     instance: String,
     /// Dev containers.
@@ -174,6 +188,12 @@ struct Shared {
     /// The version each Claude program printed for `--version`, by program (only a version is kept; each program's
     /// slot is locked while its first probe runs).
     claude_versions: Mutex<HashMap<String, ClaudeVersion>>,
+    /// The review comments of previewed files.
+    comments: CommentStore,
+    /// Where the plugin's hook records each Claude session's messaging socket.
+    sockets_dir: PathBuf,
+    /// Held while comments are sent, so two sends never deliver the same open comments twice.
+    comment_sends: Mutex<()>,
 }
 
 impl Shared {
@@ -407,6 +427,9 @@ pub async fn serve(listener: Listener, options: ServerOptions) -> anyhow::Result
         paste_dir: options.paste_dir,
         plugin_dir: options.plugin_dir,
         claude_versions: Mutex::new(HashMap::new()),
+        comments: CommentStore::new(options.comments_dir),
+        sockets_dir: options.sockets_dir,
+        comment_sends: Mutex::new(()),
     });
     refresh_containers(&shared);
     let probes = shared.docker.is_some().then(|| {
@@ -443,7 +466,7 @@ pub async fn serve(listener: Listener, options: ServerOptions) -> anyhow::Result
             }
         })
     };
-    let sent_files_task = tokio::spawn(watch_sent_files(shared.clone()));
+    let watch_task = tokio::spawn(watch_files(shared.clone()));
     let search_task = {
         let shared = shared.clone();
         tokio::spawn(async move {
@@ -469,7 +492,7 @@ pub async fn serve(listener: Listener, options: ServerOptions) -> anyhow::Result
     idle.abort();
     ticker.abort();
     search_task.abort();
-    sent_files_task.abort();
+    watch_task.abort();
     for task in shared.lock().indexers.values() {
         task.abort();
     }
@@ -798,6 +821,22 @@ fn handle_message(shared: &Arc<Shared>, client_id: u64, message: ClientMessage) 
             git_diff_request(shared, request, folder, path, old_path, full, commit)
         }
         ClientMessage::GitCommit { request, folder, hash } => git_commit_request(shared, request, folder, hash),
+        ClientMessage::AddComment { path, comment, send_to } => add_comment(shared, path, comment, send_to),
+        ClientMessage::EditComment { path, id, text } => {
+            change_comment(shared, path, move |store, file| store.edit(file, &id, &text))
+        }
+        ClientMessage::SendComments { path, session } => send_comments(shared, path, session),
+        ClientMessage::ReopenComment { path, id } => {
+            change_comment(shared, path, move |store, file| store.reopen(file, &id))
+        }
+        ClientMessage::DeleteComment { path, id } => {
+            change_comment(shared, path, move |store, file| store.delete(file, &id))
+        }
+        ClientMessage::WatchComments { paths } => {
+            let mut state = shared.lock();
+            state.comment_paths = paths.into_iter().collect();
+            state.comment_watch_epoch += 1;
+        }
         ClientMessage::Kill { pane } => {
             let mut state = shared.lock();
             let inside = state
@@ -816,14 +855,38 @@ fn handle_message(shared: &Arc<Shared>, client_id: u64, message: ClientMessage) 
     }
 }
 
-/// Every second, read the transcripts of the watched sessions (see `sent_files::watched`) off the async threads and
-/// publish the lists that changed. Does nothing while nothing is watched.
-async fn watch_sent_files(shared: Arc<Shared>) {
+/// Every second, off the async threads: send the comments of the watched files that changed (see `CommentWatch`),
+/// then read the transcripts of the watched sessions (see `sent_files::watched`) and publish the lists that changed.
+/// Each does nothing while nothing is watched.
+async fn watch_files(shared: Arc<Shared>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watch = SentFilesWatch::default();
+    let (mut comment_watch, mut comment_epoch) = (CommentWatch::default(), 0);
     loop {
         interval.tick().await;
+        let (paths, epoch) = {
+            let state = shared.lock();
+            (state.comment_paths.clone(), state.comment_watch_epoch)
+        };
+        if epoch != comment_epoch {
+            (comment_watch, comment_epoch) = (CommentWatch::default(), epoch);
+        }
+        if !paths.is_empty() {
+            let (task_shared, mut task_watch) = (shared.clone(), std::mem::take(&mut comment_watch));
+            let read = tokio::task::spawn_blocking(move || {
+                let changes = task_watch.tick(&task_shared.comments, &paths);
+                (task_watch, changes)
+            })
+            .await;
+            if let Ok((back, changes)) = read {
+                comment_watch = back;
+                let state = shared.lock();
+                for (path, comments) in changes {
+                    state.control(&DaemonMessage::Comments { path, comments });
+                }
+            }
+        }
         let (ids, dirs) = {
             let state = shared.lock();
             let preview_panes: HashSet<PaneId> =
@@ -1034,6 +1097,159 @@ fn read_file_request(shared: &Arc<Shared>, request: u64, path: String, known_mti
         let body = crate::read_file::read_file(&path, known_mtime_ms, std::env::home_dir().as_deref());
         let frame = Frame::control(&DaemonMessage::FileContents { request, body });
         shared.lock().send_frame(frame);
+    });
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+/// The pid of `session`'s Claude when comments can be sent to it: the session runs (the index has its pid) in a pane
+/// started with the preview plugin. Else the reason, as the GUI shows it. A session that is not the one its pane runs
+/// now (one from before `/clear`) is not Managed, so it is refused too.
+fn comment_target(state: &State, session: &str) -> Result<u32, String> {
+    const NOT_RUNNING: &str = "This session isn't running";
+    let pane = state
+        .sent
+        .iter()
+        .find(|info| info.id == session)
+        .and_then(|info| match info.state {
+            SessionState::Managed { pane } => Some(pane),
+            _ => None,
+        })
+        .ok_or(NOT_RUNNING)?;
+    let pid = state
+        .records
+        .iter()
+        .flat_map(|records| records.iter())
+        .find_map(|record| match record.state {
+            IndexState::Running { pid } if record.id == session => Some(pid),
+            _ => None,
+        })
+        .ok_or(NOT_RUNNING)?;
+    if !state.panes.get(&pane).is_some_and(|pane| pane.preview) {
+        return Err("This session can't receive comments".into());
+    }
+    Ok(pid)
+}
+
+/// Readable text of a failed comment change.
+fn comment_error(err: CommentError) -> String {
+    match err {
+        CommentError::Io(err) => err.to_string(),
+        CommentError::NoSuchComment => "no such comment".into(),
+        CommentError::NotOpen => "the comment is not open".into(),
+    }
+}
+
+/// Send `file`'s comments to the GUI as `Comments` for `path` (the name the GUI used).
+fn push_comments(shared: &Shared, path: &str, file: &Path) {
+    match shared.comments.load(file) {
+        Ok(comments) => {
+            let frame = Frame::control(&DaemonMessage::Comments { path: path.to_string(), comments });
+            shared.lock().send_frame(frame);
+        }
+        Err(err) => tracing::warn!("could not read the comments of {}: {err}", file.display()),
+    }
+}
+
+/// Deliver `comments` of `file` to `session` (whose Claude is `target`) in one message, then mark them sent. A failed
+/// or timed-out send is never tried again (a late delivery could duplicate it): the comments stay open and the GUI
+/// gets `CommentSendFailed`. Blocks; call off the async threads.
+fn deliver_comments(
+    shared: &Shared,
+    path: &str,
+    file: &Path,
+    comments: &[Comment],
+    session: &str,
+    target: Result<u32, String>,
+) {
+    let sent = target.and_then(|pid| {
+        let record = claude_socket::socket_for(&shared.sockets_dir, session, Some(pid))
+            .ok_or_else(|| "Couldn't reach Claude: no messaging socket".to_string())?;
+        claude_socket::send(&record, &claude_socket::compose(file, comments), COMMENT_SEND_TIMEOUT)
+            .map_err(|err| format!("Couldn't reach Claude: {err}"))
+    });
+    let failure = match sent {
+        Ok(()) => {
+            let ids: Vec<String> = comments.iter().map(|comment| comment.id.clone()).collect();
+            shared.comments.mark_sent(file, &ids, Some(session), now_ms()).err().map(|err| {
+                tracing::warn!("comments sent but not marked sent: {err}");
+                format!("Sent, but couldn't mark the comments sent: {err}")
+            })
+        }
+        Err(reason) => Some(reason),
+    };
+    if let Some(reason) = failure {
+        let message = DaemonMessage::CommentSendFailed { path: path.to_string(), session: session.to_string(), reason };
+        shared.lock().control(&message);
+    }
+}
+
+/// Answer `AddComment` off the async threads: store the comment, send it to `send_to` when given, then send the
+/// file's comments.
+fn add_comment(shared: &Arc<Shared>, path: String, comment: NewComment, send_to: Option<String>) {
+    let target = send_to.map(|session| {
+        let target = comment_target(&shared.lock(), &session);
+        (session, target)
+    });
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = comment_path(&path, std::env::home_dir().as_deref());
+        let _sending = shared.comment_sends.lock().unwrap_or_else(PoisonError::into_inner);
+        match shared.comments.add(&file, comment, now_ms()) {
+            Ok(added) => {
+                if let Some((session, target)) = target {
+                    deliver_comments(&shared, &path, &file, &[added], &session, target);
+                }
+            }
+            Err(err) => {
+                shared.lock().control(&DaemonMessage::Error { message: format!("Couldn't add the comment: {err}") })
+            }
+        }
+        push_comments(&shared, &path, &file);
+    });
+}
+
+/// Answer `SendComments` off the async threads: every open comment of `path` goes to `session` in one message.
+fn send_comments(shared: &Arc<Shared>, path: String, session: String) {
+    let target = comment_target(&shared.lock(), &session);
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = comment_path(&path, std::env::home_dir().as_deref());
+        let _sending = shared.comment_sends.lock().unwrap_or_else(PoisonError::into_inner);
+        match shared.comments.load(&file) {
+            Ok(comments) => {
+                let open: Vec<Comment> =
+                    comments.into_iter().filter(|comment| comment.state == CommentState::Open).collect();
+                if !open.is_empty() {
+                    deliver_comments(&shared, &path, &file, &open, &session, target);
+                }
+            }
+            Err(err) => {
+                shared.lock().control(&DaemonMessage::Error { message: format!("Couldn't read the comments: {err}") })
+            }
+        }
+        push_comments(&shared, &path, &file);
+    });
+}
+
+/// Answer `EditComment`, `ReopenComment` and `DeleteComment` off the async threads: run `change`, then send the
+/// file's comments.
+fn change_comment(
+    shared: &Arc<Shared>,
+    path: String,
+    change: impl FnOnce(&CommentStore, &Path) -> Result<(), CommentError> + Send + 'static,
+) {
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = comment_path(&path, std::env::home_dir().as_deref());
+        if let Err(err) = change(&shared.comments, &file) {
+            let message = format!("Couldn't change the comment: {}", comment_error(err));
+            shared.lock().control(&DaemonMessage::Error { message });
+        }
+        push_comments(&shared, &path, &file);
     });
 }
 
@@ -1440,6 +1656,9 @@ mod tests {
             paste_dir: None,
             plugin_dir: None,
             claude_versions: Mutex::new(HashMap::new()),
+            comments: CommentStore::new(std::env::temp_dir().join("gantry-test-comments")),
+            sockets_dir: std::env::temp_dir().join("gantry-test-sockets"),
+            comment_sends: Mutex::new(()),
         });
         let spec = || SpawnRequest {
             preview: false,
@@ -1484,6 +1703,9 @@ mod tests {
             paste_dir: None,
             plugin_dir: None,
             claude_versions: Mutex::new(HashMap::new()),
+            comments: CommentStore::new(std::env::temp_dir().join("gantry-test-comments")),
+            sockets_dir: std::env::temp_dir().join("gantry-test-sockets"),
+            comment_sends: Mutex::new(()),
         });
         let spec = SpawnRequest {
             preview: false,
@@ -1536,6 +1758,9 @@ mod tests {
             paste_dir: None,
             plugin_dir: None,
             claude_versions: Mutex::new(HashMap::new()),
+            comments: CommentStore::new(std::env::temp_dir().join("gantry-test-comments")),
+            sockets_dir: std::env::temp_dir().join("gantry-test-sockets"),
+            comment_sends: Mutex::new(()),
         });
         let spec = SpawnRequest {
             preview: false,
@@ -1597,6 +1822,9 @@ mod tests {
             paste_dir: None,
             plugin_dir: None,
             claude_versions: Mutex::new(HashMap::new()),
+            comments: CommentStore::new(std::env::temp_dir().join("gantry-test-comments")),
+            sockets_dir: std::env::temp_dir().join("gantry-test-sockets"),
+            comment_sends: Mutex::new(()),
         });
         let poisoner = shared.clone();
         let _ = std::thread::spawn(move || {

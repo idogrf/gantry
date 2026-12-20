@@ -98,6 +98,8 @@ pub fn run_daemon(options: DaemonOptions) -> anyhow::Result<DaemonOutcome> {
                 docker,
                 paste_dir: Some(paths.paste_dir.clone()),
                 plugin_dir,
+                comments_dir: paths.comments_dir.clone(),
+                sockets_dir: paths.sockets_dir.clone(),
             },
         )
         .await

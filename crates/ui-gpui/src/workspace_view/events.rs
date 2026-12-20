@@ -236,6 +236,8 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
+                // Comments reach the preview in a later step of the comments feature.
+                ClientEvent::Comments { .. } | ClientEvent::CommentSendFailed { .. } => {}
                 ClientEvent::TakenOver if !host.is_local() => self.host_taken_over(host, cx),
                 ClientEvent::Disconnected if !host.is_local() => self.host_dropped(host, window, cx),
                 ClientEvent::TakenOver | ClientEvent::Disconnected => {

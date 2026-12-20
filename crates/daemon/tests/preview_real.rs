@@ -39,6 +39,8 @@ async fn real_claude_sends_a_file() {
         docker: None,
         paste_dir: Some(paths.paste_dir.clone()),
         plugin_dir: Some(plugin_dir),
+        comments_dir: paths.comments_dir.clone(),
+        sockets_dir: paths.sockets_dir.clone(),
     };
     tokio::spawn(serve(listener, options));
 

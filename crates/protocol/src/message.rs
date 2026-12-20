@@ -7,10 +7,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::comments::{Comment, NewComment};
 use crate::host::HostId;
 
 /// Protocol version; bump on any incompatible change to non-frozen messages.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Daemon-assigned identifier of a pane (one PTY session).
 pub type PaneId = u64;
@@ -388,6 +389,53 @@ pub enum ClientMessage {
         path: String,
         /// The modification time the client already has; the reply is `Unchanged` when it still matches.
         known_mtime_ms: Option<u64>,
+    },
+    /// Add a comment to the file at `path` (absolute, or starting with `~`), then send it to `send_to` when given;
+    /// answered by `Comments` (and `CommentSendFailed` when the send fails, leaving it open).
+    AddComment {
+        /// The commented file.
+        path: String,
+        /// The comment.
+        comment: NewComment,
+        /// The session to send it to at once.
+        send_to: Option<String>,
+    },
+    /// Change the text of an open comment; answered by `Comments`.
+    EditComment {
+        /// The commented file.
+        path: String,
+        /// The comment's id.
+        id: String,
+        /// Its new text.
+        text: String,
+    },
+    /// Send every open comment of `path` to `session` in one message; answered by `Comments`, or
+    /// `CommentSendFailed` (the comments stay open).
+    SendComments {
+        /// The commented file.
+        path: String,
+        /// The Claude session to send them to.
+        session: String,
+    },
+    /// Make a comment open again; answered by `Comments`.
+    ReopenComment {
+        /// The commented file.
+        path: String,
+        /// The comment's id.
+        id: String,
+    },
+    /// Delete an open comment; answered by `Comments`.
+    DeleteComment {
+        /// The commented file.
+        path: String,
+        /// The comment's id.
+        id: String,
+    },
+    /// The files whose comments the GUI shows; each message replaces the set. Each file's comments arrive in
+    /// `Comments`, then again whenever they change.
+    WatchComments {
+        /// The files, as in `AddComment`.
+        paths: Vec<String>,
     },
     /// Save a pasted image where `pane`'s Claude can read it; answered by `PasteImageSaved` or `PasteImageFailed`.
     /// Only sent to a daemon whose `Welcome.paste_image` is true (no protocol bump: older daemons never see it).
@@ -794,6 +842,22 @@ pub enum DaemonMessage {
         /// Why.
         problem: GitProblem,
     },
+    /// The comments of a file, after a change or for `WatchComments`.
+    Comments {
+        /// The file, as the GUI named it.
+        path: String,
+        /// Its comments, oldest first.
+        comments: Vec<Comment>,
+    },
+    /// Sending comments to a session failed; they stay open.
+    CommentSendFailed {
+        /// The file, as the GUI named it.
+        path: String,
+        /// The session they were for.
+        session: String,
+        /// Why, readable.
+        reason: String,
+    },
     /// Another GUI connected; this connection is closed next.
     TakenOver,
     /// A request could not be handled.
@@ -1079,12 +1143,62 @@ mod tests {
         assert_eq!((spec.claude, spec.env.len(), spec.scrollback), (false, 0, None));
         let pane = r#"{"pane":1,"program":"sh","args":[],"cwd":"/","last_focused":0}"#;
         assert!(!serde_json::from_str::<PaneInfo>(pane).unwrap().claude);
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
     }
 
     #[test]
-    fn protocol_is_eleven() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+    fn protocol_is_12() {
+        assert_eq!(PROTOCOL_VERSION, 12);
+    }
+
+    #[test]
+    fn comment_messages_round_trip() {
+        use crate::comments::CommentState;
+        let new = NewComment {
+            quote: "the quote".into(),
+            before: "before ".into(),
+            after: " after".into(),
+            block: 3,
+            text: "Why?".into(),
+        };
+        for msg in [
+            ClientMessage::AddComment { path: "~/a b/ü.md".into(), comment: new.clone(), send_to: None },
+            ClientMessage::AddComment { path: "/w/plan.md".into(), comment: new, send_to: Some("s1".into()) },
+            ClientMessage::EditComment { path: "/w/plan.md".into(), id: "c1".into(), text: "new".into() },
+            ClientMessage::SendComments { path: "/w/plan.md".into(), session: "s1".into() },
+            ClientMessage::ReopenComment { path: "/w/plan.md".into(), id: "c2".into() },
+            ClientMessage::DeleteComment { path: "/w/plan.md".into(), id: "c3".into() },
+            ClientMessage::WatchComments { paths: vec!["/w/plan.md".into(), "~/b.md".into()] },
+        ] {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<ClientMessage>(&json).unwrap(), msg);
+        }
+        let comment = Comment {
+            id: "c1".into(),
+            quote: "q".into(),
+            before: String::new(),
+            after: String::new(),
+            block: 0,
+            text: "t".into(),
+            state: CommentState::Sent,
+            created_ms: 1,
+            sent_ms: Some(2),
+            resolved_ms: None,
+            note: None,
+            session: Some("s1".into()),
+        };
+        for reply in [
+            DaemonMessage::Comments { path: "/w/plan.md".into(), comments: vec![comment] },
+            DaemonMessage::Comments { path: "/w/plan.md".into(), comments: Vec::new() },
+            DaemonMessage::CommentSendFailed {
+                path: "/w/plan.md".into(),
+                session: "s1".into(),
+                reason: "This session isn't running".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&reply).unwrap();
+            assert_eq!(serde_json::from_str::<DaemonMessage>(&json).unwrap(), reply);
+        }
     }
 
     #[test]

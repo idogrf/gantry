@@ -318,6 +318,13 @@ impl WorkspaceView {
                     self.sync_panes(cx);
                 }
             }
+            DialogAction::DeleteComments { leaf, ids } => {
+                if index == 1 {
+                    for id in &ids {
+                        self.delete_comment(leaf, id, cx);
+                    }
+                }
+            }
             DialogAction::Pause { leaf } => {
                 let key = self.workspace.leaves.get(&leaf).and_then(|entry| entry.key());
                 if index == 1

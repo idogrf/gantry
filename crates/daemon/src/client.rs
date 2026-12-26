@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Stream, prelude::*};
+use protocol::comments::{Comment, NewComment};
 use protocol::frame::{Frame, read_frame, write_frame};
 use protocol::message::{
     ClientMessage, ContainerChoice, DaemonMessage, DirEntry, FileBody, ImageFormat, PROTOCOL_VERSION, PaletteColors,
@@ -174,6 +175,29 @@ pub enum ClientEvent {
         /// The pane that asked.
         pane: PaneId,
         /// Why.
+        reason: String,
+    },
+    /// The comments of a file, after a change or for `watch_comments`.
+    Comments {
+        /// The file, as the GUI named it.
+        path: String,
+        /// Its comments, oldest first.
+        comments: Vec<Comment>,
+    },
+    /// Sending comments to a session failed; they stay open.
+    CommentSendFailed {
+        /// The file, as the GUI named it.
+        path: String,
+        /// The session they were for.
+        session: String,
+        /// Why, readable.
+        reason: String,
+    },
+    /// Editing, deleting or reopening a comment was refused or failed; the comments are as `Comments` says.
+    CommentChangeFailed {
+        /// The file, as the GUI named it.
+        path: String,
+        /// Why, readable.
         reason: String,
     },
     /// Another GUI took over the daemon.
@@ -386,6 +410,38 @@ impl DaemonClient {
         self.send(&ClientMessage::WatchSentFiles { sessions: sessions.to_vec() });
     }
 
+    /// Add a comment to the file at `path` (absolute or starting with `~`), sent to `send_to` at once when given;
+    /// answered by `Comments` (and `CommentSendFailed` when the send fails).
+    pub fn add_comment(&self, path: &str, comment: NewComment, send_to: Option<&str>) {
+        self.send(&ClientMessage::AddComment { path: path.into(), comment, send_to: send_to.map(String::from) });
+    }
+
+    /// Change the text of an open comment; answered by `Comments`.
+    pub fn edit_comment(&self, path: &str, id: &str, text: &str) {
+        self.send(&ClientMessage::EditComment { path: path.into(), id: id.into(), text: text.into() });
+    }
+
+    /// Send every open comment of `path` to `session`; answered by `Comments` or `CommentSendFailed`.
+    pub fn send_comments(&self, path: &str, session: &str) {
+        self.send(&ClientMessage::SendComments { path: path.into(), session: session.into() });
+    }
+
+    /// Make a comment open again; answered by `Comments`.
+    pub fn reopen_comment(&self, path: &str, id: &str) {
+        self.send(&ClientMessage::ReopenComment { path: path.into(), id: id.into() });
+    }
+
+    /// Delete an open comment; answered by `Comments`.
+    pub fn delete_comment(&self, path: &str, id: &str) {
+        self.send(&ClientMessage::DeleteComment { path: path.into(), id: id.into() });
+    }
+
+    /// Watch the comments of these files, replacing the earlier list; each file's comments arrive in `Comments`, then
+    /// again whenever they change.
+    pub fn watch_comments(&self, paths: &[String]) {
+        self.send(&ClientMessage::WatchComments { paths: paths.to_vec() });
+    }
+
     /// Mark the pane as most recently focused.
     pub fn focus(&self, pane: PaneId) {
         self.send(&ClientMessage::Focus { pane });
@@ -502,6 +558,13 @@ where
                 Some(Ok(DaemonMessage::PasteImageSaved { pane, path })) => ClientEvent::PasteImageSaved { pane, path },
                 Some(Ok(DaemonMessage::PasteImageFailed { pane, reason })) => {
                     ClientEvent::PasteImageFailed { pane, reason }
+                }
+                Some(Ok(DaemonMessage::Comments { path, comments })) => ClientEvent::Comments { path, comments },
+                Some(Ok(DaemonMessage::CommentSendFailed { path, session, reason })) => {
+                    ClientEvent::CommentSendFailed { path, session, reason }
+                }
+                Some(Ok(DaemonMessage::CommentChangeFailed { path, reason })) => {
+                    ClientEvent::CommentChangeFailed { path, reason }
                 }
                 Some(Ok(DaemonMessage::TakenOver)) => ClientEvent::TakenOver,
                 Some(Ok(other)) => {

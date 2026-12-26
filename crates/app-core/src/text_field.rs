@@ -1,4 +1,5 @@
-//! A single-line text field's contents and cursor; the GUI draws it and forwards editing keys.
+//! A text field's contents and cursor; the GUI draws it and forwards editing keys. Single line, except where text is
+//! added with `insert_lines` (the preview's comment card).
 
 /// Text plus a cursor and a selection anchor (byte offsets on character boundaries). The selection
 /// is the range between `anchor` and `cursor`; it is empty when they are equal.
@@ -55,6 +56,21 @@ impl TextField {
         self.text.insert_str(self.cursor, &text);
         self.cursor += text.len();
         self.anchor = self.cursor;
+    }
+
+    /// `insert` that keeps line breaks (`\r\n` and `\r` become `\n`): typing Enter or pasting in a multi-line field.
+    pub fn insert_lines(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = text.split('\n').collect();
+        for (ix, line) in lines.iter().enumerate() {
+            if ix > 0 {
+                self.delete_selection();
+                self.text.insert(self.cursor, '\n');
+                self.cursor += 1;
+                self.anchor = self.cursor;
+            }
+            self.insert(line);
+        }
     }
 
     /// Delete the selection, or the character before the cursor.
@@ -208,6 +224,18 @@ impl TextField {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_lines_keeps_line_breaks_and_replaces_the_selection() {
+        let mut field = TextField::default();
+        field.insert("ab");
+        field.select_all();
+        field.insert_lines("one\r\ntwo\rthree\n");
+        assert_eq!(field.text(), "one\ntwo\nthree\n");
+        assert_eq!(field.cursor(), field.text().len());
+        field.insert("x\ny");
+        assert_eq!(field.text(), "one\ntwo\nthree\nxy", "plain insert still drops line breaks");
+    }
 
     #[test]
     fn editing_respects_multibyte_characters() {

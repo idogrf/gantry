@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use protocol::message::FileBody;
+use protocol::message::{FileBody, NOT_A_FILE};
 
 /// Largest file the daemon sends.
 pub const MAX_BYTES: u64 = 25 * 1024 * 1024;
@@ -19,7 +19,7 @@ pub fn read_file(path: &str, known_mtime_ms: Option<u64>, home: Option<&Path>) -
     };
     // Checked before opening: opening a FIFO would block the thread until someone writes to it.
     if !meta.is_file() {
-        return FileBody::Failed { reason: "not a file".into() };
+        return FileBody::Failed { reason: NOT_A_FILE.into() };
     }
     if meta.len() > MAX_BYTES {
         return FileBody::TooLarge { size: meta.len() };
@@ -90,7 +90,7 @@ mod tests {
     fn a_folder_fails_without_blocking() {
         let tmp = tempfile::tempdir().unwrap();
         let body = read_file(tmp.path().to_str().unwrap(), None, None);
-        assert_eq!(body, FileBody::Failed { reason: "not a file".into() });
+        assert_eq!(body, FileBody::Failed { reason: NOT_A_FILE.into() });
     }
 
     // `mkfifo` through the command: `libc` is not a dependency of this crate.
@@ -101,7 +101,7 @@ mod tests {
         let fifo = tmp.path().join("pipe");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let body = read_file(fifo.to_str().unwrap(), None, None);
-        assert_eq!(body, FileBody::Failed { reason: "not a file".into() });
+        assert_eq!(body, FileBody::Failed { reason: NOT_A_FILE.into() });
     }
 
     #[test]

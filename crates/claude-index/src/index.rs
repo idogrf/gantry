@@ -53,6 +53,8 @@ pub struct SessionRecord {
     pub claude_dir: Option<PathBuf>,
     /// Your newest prompt, from the transcript's `last-prompt` record; `None` when there is none.
     pub last_prompt: Option<String>,
+    /// The session's permission mode from its transcript's newest `permission-mode` record; `None` when unknown.
+    pub permission_mode: Option<String>,
 }
 
 struct Cached {
@@ -92,8 +94,11 @@ impl<H: Host> Index<H> {
                 });
                 // The tail window can lose the last prompt in a long turn; the file only grows, so keep the old one.
                 let earlier = self.cache.get(&path).and_then(|cached| cached.summary.as_ref()?.last_prompt.clone());
+                let earlier_mode =
+                    self.cache.get(&path).and_then(|cached| cached.summary.as_ref()?.permission_mode.clone());
                 if let Some(summary) = summary.as_mut() {
                     summary.last_prompt = summary.last_prompt.take().or(earlier);
+                    summary.permission_mode = summary.permission_mode.take().or(earlier_mode);
                 }
                 self.cache.insert(path.clone(), Cached { modified, len, summary, scan });
             }
@@ -111,6 +116,7 @@ impl<H: Host> Index<H> {
                 container_id: None,
                 claude_dir: Some(self.config.clone()),
                 last_prompt: summary.last_prompt.clone(),
+                permission_mode: summary.permission_mode.clone(),
             };
             // The same id in two folders: keep the newer.
             if records.get(&record.id).is_none_or(|old| old.last_active_ms < record.last_active_ms) {
@@ -133,6 +139,7 @@ impl<H: Host> Index<H> {
                 container_id: None,
                 claude_dir: Some(self.config.clone()),
                 last_prompt: None,
+                permission_mode: None,
             });
             // A host process beats a container entry for the same session.
             if !matches!(record.state, IndexState::Running { .. }) {

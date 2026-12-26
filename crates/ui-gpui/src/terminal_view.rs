@@ -24,7 +24,7 @@ use app_core::settings::Settings;
 use app_core::snapshot::{CellStyle, Rgb, ScreenSnapshot, row_spans};
 use app_core::term_state::TermState;
 use app_core::theme_colors::{deepen, mix, terminal_palette};
-use app_core::url::link_at;
+use app_core::url::{Target, link_at};
 use app_core::workspace::PaneLaunch;
 use daemon::client::{ClientEvent, DaemonClient};
 use gpui::{
@@ -212,7 +212,7 @@ impl Drag {
 }
 
 /// Something the workspace should react to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
     /// The user clicked into the pane.
     Focused,
@@ -224,6 +224,8 @@ pub enum PaneEvent {
     TitleChanged,
     /// The button on the host's card was pressed (Connect, Reconnect, Sign in).
     HostAction,
+    /// The user Ctrl/Cmd+clicked a file path (`/…` or `~/…`, as written in the pane).
+    OpenPath(String),
 }
 
 /// One terminal pane, showing a daemon-owned session.
@@ -636,7 +638,16 @@ impl TerminalView {
         if link_modifier(event.modifiers)
             && let Some(link) = link_at(&self.term.row_text(row), col as usize)
         {
-            cx.open_url(&link.url);
+            match link.target {
+                Target::Url(url) => cx.open_url(&url),
+                Target::Path(path) => {
+                    // The file usually opens in a pane that takes the focus, so this one never hears the
+                    // modifier's release: drop the underline now.
+                    self.hovered_link = None;
+                    cx.notify();
+                    cx.emit(PaneEvent::OpenPath(path));
+                }
+            }
             return;
         }
         if let Some(button) = report_button(event.button)

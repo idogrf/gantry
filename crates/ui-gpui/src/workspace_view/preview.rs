@@ -14,7 +14,9 @@ use app_core::preview::{
 use app_core::preview_reads::{FileKey, POLL, Shown};
 use app_core::session_tree::{age, session_title};
 use app_core::split_tree::{Axis, NodeId};
-use app_core::workspace::PreviewPlace;
+use app_core::toasts::Notice;
+use app_core::url::{container_path, local_path};
+use app_core::workspace::{DropFile, PreviewPlace};
 use gpui::{App, AppContext, ClipboardItem, Context, Task, Window};
 use preview_doc::highlight::highlight_file;
 use preview_doc::markdown::{self, LinkTarget, MAX_MARKDOWN_BYTES};
@@ -28,7 +30,7 @@ use crate::context_menu::OpenMenu;
 use crate::pdf_renderer::{FileStatus, RendererEvent, file_key};
 use crate::preview_view::{
     Content, MAX_IMAGES_IN_VIEW, PDF_BROKEN, PDF_ENCRYPTED, PDF_WRONG_BUILD, PdfWant, PreviewEvent, PreviewModel,
-    PreviewTab, PreviewView, now_ms, same_content,
+    PreviewTab, PreviewView, now_ms, same_content, tab_after_send,
 };
 use crate::settings_store::SettingsStore;
 
@@ -43,7 +45,7 @@ fn closed_label(files: &[SentFile]) -> String {
 /// What to send each host's daemon with `WatchSentFiles`: the hosts (among `connected`) whose wanted session list
 /// differs from the one `sent` last, with the new list (empty when the host lost its last preview). A `fresh` host
 /// (its session list just arrived, so possibly a daemon that still watches old sessions) always gets its list.
-fn watch_changes(
+pub(super) fn watch_changes(
     want: &BTreeMap<HostId, Vec<String>>,
     sent: &HashMap<HostId, Vec<String>>,
     fresh: &HashSet<HostId>,
@@ -87,6 +89,7 @@ fn same_model(a: &PreviewModel, b: &PreviewModel) -> bool {
         && a.images.len() == b.images.len()
         && a.images.iter().all(|(path, x)| b.images.get(path).is_some_and(|y| same_content(x, y)))
         && a.closed == b.closed
+        && (&a.comments, &a.send_block, a.bypass) == (&b.comments, &b.send_block, b.bypass)
         && a.tabs.len() == b.tabs.len()
         && a.tabs.iter().zip(&b.tabs).all(|(x, y)| {
             (&x.id, &x.name, &x.path, &x.caption, x.unseen, x.sent_ms)
@@ -345,6 +348,28 @@ fn can_open(local: bool, connected: bool, exists: bool, content: &Content) -> bo
     !gone(local, exists, content) && (local || (connected && !matches!(content, Content::TooLarge(Some(_)))))
 }
 
+/// What to do with a path Ctrl/Cmd+clicked in an SSH pane, from its host's `ReadFile` answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteOutcome {
+    /// It is a file (sent, or too large to send): open it held.
+    Open,
+    /// No such file.
+    NotFound,
+    /// A folder (or another non-file): it cannot be opened from here.
+    Folder,
+    /// It could not be read for another reason: nothing.
+    Nothing,
+}
+
+fn remote_outcome(shown: Option<&Shown>) -> RemoteOutcome {
+    match shown {
+        Some(Shown::Bytes { .. } | Shown::TooLarge { .. }) => RemoteOutcome::Open,
+        Some(Shown::Missing) => RemoteOutcome::NotFound,
+        Some(Shown::Failed { reason }) if reason == protocol::message::NOT_A_FILE => RemoteOutcome::Folder,
+        Some(Shown::Failed { .. }) | None => RemoteOutcome::Nothing,
+    }
+}
+
 /// Whether a file's decoded content must be made again from the byte cache: nothing decoded and no parse under way,
 /// but the cache holds it.
 fn needs_refill(decoded: bool, parsing: bool, shown: Option<&Shown>) -> bool {
@@ -542,6 +567,7 @@ impl WorkspaceView {
         self.mark_previews_seen(window, cx);
         self.ask_previews(window, cx);
         self.pdf_refresh(cx);
+        self.sync_comment_watch(cx);
     }
 
     /// The task that hands each helper message to the renderer as it arrives (all that are waiting at once), then
@@ -767,6 +793,22 @@ impl WorkspaceView {
                 Self::open_copy(&key, &id, data, cx);
             }
         }
+        let checked: Vec<FileKey> =
+            self.open_path_after_read.keys().filter(|key| !self.reads.in_flight(key)).cloned().collect();
+        for key in checked {
+            let Some(leaf) = self.open_path_after_read.remove(&key) else { continue };
+            let written = key.path.to_string_lossy().into_owned();
+            let notice = match remote_outcome(self.reads.shown(&key)) {
+                RemoteOutcome::Open => {
+                    self.show_held(leaf, key.host, key.path, window, cx);
+                    continue;
+                }
+                RemoteOutcome::NotFound => Notice::not_found(&written, Some(key.host.name())),
+                RemoteOutcome::Folder => Notice::folder_elsewhere(&written, Some(key.host.name())),
+                RemoteOutcome::Nothing => continue,
+            };
+            self.push_notice(leaf, key.host, notice, window, cx);
+        }
         if changed.is_some() {
             self.push_preview_models(cx);
             cx.notify();
@@ -937,6 +979,69 @@ impl WorkspaceView {
         self.parse_gen.retain(|key, _| &key.host != host);
         self.parse_queued.retain(|key, _| &key.host != host);
         self.open_after_read.retain(|key, _| &key.host != host);
+        self.open_path_after_read.retain(|key, _| &key.host != host);
+    }
+
+    /// A path Ctrl/Cmd+clicked in pane `leaf`, as written there. On an SSH host it is asked about first and a file
+    /// opens held. Here (a dev container's path mapped through its session's folder): a file the preview shows opens
+    /// held, any other file in the system's app, a folder in the file manager unless it is a container's. A notice
+    /// says what opened outside Gantry, what does not exist and which folder cannot be opened.
+    pub(super) fn open_path(&mut self, leaf: NodeId, written: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.workspace.leaves.get(&leaf) else { return };
+        let host = entry.host.clone();
+        if !host.is_local() {
+            let key = FileKey { host, path: PathBuf::from(written) };
+            if let Some((request, known)) = self.reads.request_now(&key, Instant::now()) {
+                self.send_read(&key, request, known);
+            }
+            self.open_path_after_read.insert(key, leaf);
+            return;
+        }
+        let container = entry.launch.container.is_some();
+        let path = if container {
+            let sessions = self.sidebar.read(cx).sessions();
+            let info = entry.session.as_deref().and_then(|id| sessions.get(&host, id));
+            info.and_then(|info| container_path(written, &info.container.as_ref()?.path, &info.cwd))
+        } else {
+            local_path(written, std::env::home_dir().as_deref())
+        };
+        let Some(path) = path else { return };
+        let notice = if path.is_dir() {
+            if container {
+                Notice::folder_elsewhere(written, None)
+            } else {
+                cx.open_with_system(&path);
+                Notice::opened_folder(&path)
+            }
+        } else if path.is_file() {
+            if !matches!(kind_of(&path), FileKind::NotPreviewed | FileKind::Html) {
+                self.show_held(leaf, host, path, window, cx);
+                return;
+            }
+            cx.open_with_system(&path);
+            Notice::opened_file(&path)
+        } else if !path.exists() {
+            Notice::not_found(written, None)
+        } else {
+            return;
+        };
+        self.push_notice(leaf, host, notice, window, cx);
+    }
+
+    /// Show `path` on `host` in a holding pane beside pane `leaf` (`Workspace::open_held`).
+    fn show_held(&mut self, leaf: NodeId, host: HostId, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let id = format!("path:{}", path.display());
+        let file = SentFile { id, path, sent_ms: now_ms(), caption: None, backlog: false };
+        let file = DropFile { host, session: None, file };
+        let Some(shown) = self.workspace.open_held(&file, leaf, self.sidebar.read(cx).sessions()) else { return };
+        if !self.previews.contains_key(&shown) {
+            self.add_preview(shown, window, cx);
+        }
+        self.update_previews(cx);
+        self.previews_in_view(window, cx);
+        self.focus_current(window, cx);
+        self.save(cx);
+        cx.notify();
     }
 
     /// Write a remote file's bytes to a temporary copy and open that in the system viewer.
@@ -953,7 +1058,7 @@ impl WorkspaceView {
     }
 
     /// The file preview `leaf` shows, as its key and sent-file id.
-    fn active_file(&self, leaf: NodeId, cx: &App) -> Option<(FileKey, String)> {
+    pub(super) fn active_file(&self, leaf: NodeId, cx: &App) -> Option<(FileKey, String)> {
         let host = self.workspace.leaves.get(&leaf)?.host.clone();
         let file = self.workspace.preview_active(leaf, self.sidebar.read(cx).sessions())?;
         Some((FileKey { host, path: file.path.clone() }, file.id.clone()))
@@ -1314,6 +1419,9 @@ impl WorkspaceView {
             can_open,
             pdf_pages,
             pdf_failed,
+            comments: self.file_comments(leaf, cx).cloned(),
+            send_block: self.comment_send_target(leaf, cx).err(),
+            bypass: self.comment_bypass(leaf, cx),
         }
     }
 
@@ -1340,8 +1448,16 @@ impl WorkspaceView {
                 .and_then(|(host, id)| self.sidebar.read(cx).sessions().get(host, id))
                 .map(|info| info.sent_files.clone());
             if let Some(files) = listed {
-                if let Some(newest) = newly_sent(self.preview_known.get(leaf), &files) {
-                    saved |= self.workspace.set_preview_active(*leaf, &newest);
+                if let Some(newest) = newly_sent(self.preview_known.get(leaf), &files)
+                    && let Some(sent) = files.iter().find(|file| file.id == newest)
+                {
+                    // Never move away from a half-written comment: its tab stays, the new one stays unseen.
+                    let card = self.previews.get(leaf).and_then(|slot| {
+                        slot.view.read(cx).card_file().map(|(id, path)| (id.to_string(), path.to_path_buf()))
+                    });
+                    let card = card.as_ref().map(|(id, path)| (id.as_str(), path.as_path()));
+                    let id = tab_after_send(card, (&sent.id, &sent.path));
+                    saved |= self.workspace.set_preview_active(*leaf, id);
                 }
                 self.preview_known.insert(*leaf, files.iter().map(|file| file.id.clone()).collect::<HashSet<_>>());
             }
@@ -1361,6 +1477,7 @@ impl WorkspaceView {
     fn push_preview_models(&mut self, cx: &mut Context<Self>) -> bool {
         let rows_changed = self.push_models(cx);
         self.pdf_refresh(cx);
+        self.sync_comment_watch(cx);
         rows_changed
     }
 
@@ -1406,8 +1523,9 @@ impl WorkspaceView {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_file_counts(counts, badge, cx));
     }
 
-    /// Send each connected host the sessions its preview panes follow, when that list changed.
-    pub(super) fn sync_watch(&mut self, _cx: &mut Context<Self>) {
+    /// Send each connected host the sessions its preview panes follow, and the markdown files on screen whose comments
+    /// it watches, when those lists changed.
+    pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let connected: Vec<HostId> =
             self.hosts.iter().filter(|(_, conn)| conn.connected).map(|(host, _)| host.clone()).collect();
         let changes =
@@ -1423,6 +1541,7 @@ impl WorkspaceView {
                 self.watch_sent.insert(host, sessions);
             }
         }
+        self.sync_comment_watch(cx);
     }
 
     /// Follow a click on a link of preview `leaf`'s markdown document: a web address opens in the browser and a file
@@ -1499,6 +1618,14 @@ impl WorkspaceView {
             PreviewEvent::PdfInView => {
                 self.push_preview_models(cx);
             }
+            PreviewEvent::AddComment { anchor, text, send } => {
+                self.add_comment(leaf, anchor.clone(), text.clone(), *send, window, cx)
+            }
+            PreviewEvent::EditComment { id, text } => self.edit_comment(leaf, id, text, cx),
+            PreviewEvent::DeleteComment(id) => self.delete_comment(leaf, id, cx),
+            PreviewEvent::ReopenComment(id) => self.reopen_comment(leaf, id, cx),
+            PreviewEvent::DeleteAllComments => self.confirm_delete_all(leaf, window, cx),
+            PreviewEvent::SendComments => self.send_comments(leaf, window, cx),
         }
     }
 }
@@ -1522,6 +1649,19 @@ mod tests {
 
     fn file(path: &str) -> SentFile {
         SentFile { id: path.into(), path: PathBuf::from(path), sent_ms: 0, caption: None, backlog: false }
+    }
+
+    #[test]
+    fn a_clicked_remote_path_follows_its_hosts_answer() {
+        let bytes = Shown::Bytes { data: Arc::from(&b"x"[..]), mtime_ms: 1 };
+        assert_eq!(remote_outcome(Some(&bytes)), RemoteOutcome::Open);
+        assert_eq!(remote_outcome(Some(&Shown::TooLarge { size: 1 << 30 })), RemoteOutcome::Open);
+        assert_eq!(remote_outcome(Some(&Shown::Missing)), RemoteOutcome::NotFound);
+        let folder = Shown::Failed { reason: protocol::message::NOT_A_FILE.into() };
+        assert_eq!(remote_outcome(Some(&folder)), RemoteOutcome::Folder);
+        let denied = Shown::Failed { reason: "permission denied".into() };
+        assert_eq!(remote_outcome(Some(&denied)), RemoteOutcome::Nothing);
+        assert_eq!(remote_outcome(None), RemoteOutcome::Nothing);
     }
 
     #[test]
@@ -1599,6 +1739,9 @@ mod tests {
             can_open: false,
             pdf_pages: HashMap::new(),
             pdf_failed: HashSet::new(),
+            comments: None,
+            send_block: None,
+            bypass: false,
         }
     }
 

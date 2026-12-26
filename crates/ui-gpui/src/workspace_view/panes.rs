@@ -31,7 +31,7 @@ impl WorkspaceView {
         let remote = !host.is_local();
         let view = cx.new(|cx| TerminalView::new(client, launch, remote, window, cx));
         let subscription = cx.subscribe_in(&view, window, move |this, _, event: &PaneEvent, window, cx| {
-            this.on_pane_event(leaf, *event, window, cx)
+            this.on_pane_event(leaf, event.clone(), window, cx)
         });
         self.slots.insert(leaf, Slot { view, _subscription: subscription });
     }
@@ -140,6 +140,7 @@ impl WorkspaceView {
                 self.sync_panes(cx);
                 cx.notify()
             }
+            PaneEvent::OpenPath(written) => self.open_path(leaf, &written, window, cx),
         }
     }
 

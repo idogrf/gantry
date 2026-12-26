@@ -122,6 +122,7 @@ mod tests {
             container: None,
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
             sent_files: Vec::new(),
             shell: false,
             host: protocol::host::HostId::local(),

@@ -100,10 +100,12 @@ fn line_words(line: &str, base: usize, reorder: bool) -> Vec<Word> {
             shown[*idx] = *ch;
         }
     }
+    // A word ends after a space, and also where the next character is not beside it on screen (a word that crosses
+    // into or out of a right-to-left run): drawn as one piece, its parts would pull other words' letters together.
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut open = false;
     for (i, (_, c)) in logical.iter().enumerate() {
-        if !open {
+        if !open || pos[i].abs_diff(pos[i - 1]) != 1 {
             groups.push(Vec::new());
         }
         groups.last_mut().expect("a group is open").push(i);
@@ -213,6 +215,29 @@ mod tests {
         // The logical `(` (offset 0) is drawn at the right as `)`; the logical `)` at the left as `(`.
         assert_eq!(v.words[0].chars.last(), Some(&(')', 0)));
         assert_eq!(v.words[0].chars[0].0, '(');
+    }
+
+    /// The characters of `v`'s words as they land on screen, left to right (a reversed row's words reversed).
+    fn on_screen(v: &VisualText) -> String {
+        let mut words: Vec<&Word> = v.words.iter().collect();
+        if v.rtl {
+            words.reverse();
+        }
+        words.iter().flat_map(|w| w.chars.iter().map(|(c, _)| *c)).collect()
+    }
+
+    #[test]
+    fn a_word_crossing_into_a_right_to_left_run_keeps_the_display_order() {
+        // `("שמרתי",` starts left to right and ends inside the run `שמרתי", "בדקתי", "הוספתי`, so its characters are
+        // apart on screen; drawn as one piece they glued other words' letters together.
+        for text in [
+            r#"Refer to yourself in the feminine ("שמרתי", "בדקתי", "הוספתי")."#,
+            r#"כתבי ("Claude Code", "Gantry") בבקשה"#,
+        ] {
+            let v = visual_words(text);
+            let want: String = bidi::display_line(text).unwrap().into_iter().map(|(_, c)| c).collect();
+            assert_eq!(on_screen(&v), want, "{text}");
+        }
     }
 
     #[test]

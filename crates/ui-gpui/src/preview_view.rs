@@ -9,35 +9,50 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use app_core::comment_anchor::{self, Found, anchor_for};
+use app_core::comments::{FileComments, ListRow, PASSAGE_CHANGED, Placed, SendBlock, bar_label, list_rows, place};
 use app_core::host_state::HostCard;
 use app_core::pdf_view::{self, AHEAD, Anchor, Direction, PAGE_GAP, PdfLayout, Slot, zoom_step};
 use app_core::preview::{FileKind, TEXT_SIZE_DEFAULT, TabFit, TextDoc, file_name, fit_tabs, kind_of, text_size_step};
 use app_core::preview_zoom::{STEP, WHEEL_STEP_PX, Zoom, wheel_factor};
 use app_core::session_tree::age;
+use app_core::shortcuts::{self, Platform};
 use app_core::split_tree::NodeId;
 use app_core::workspace::DropFile;
 use gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment,
-    ListHorizontalSizingBehavior, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
+    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, Keystroke,
+    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
     ScrollWheelEvent, SharedString, Task, UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::*,
     px, rgb, rgba, svg, uniform_list,
 };
 use preview_doc::markdown::{DocImage, ImageSrc, LinkTarget, MdDoc, RowKind};
+use preview_doc::words::{logical_words, visual_words};
 use protocol::host::HostId;
 use protocol::message::SentFile;
 
 use crate::assets::{CLOSE_ICON, DIRECTION_ICON, EYE_ICON, FILE_ICON, LIST_ICON, OPEN_EXTERNAL_ICON};
+use crate::comment_card::{
+    self, CardKey, CardLook, CommentCard, KeyRoute, ThreadLook, amber, card_buttons, route_key, state_pill,
+};
+use crate::field;
 use crate::git_diff_view::size_text;
 use crate::git_scrollbar::{self, Bar, Bars, Extent};
 use crate::hover_card::{self, HoverCard};
 use crate::pane_drag::{DraggedFile, DraggedPane};
 use crate::preview_markdown::{
-    self, Gesture, Interact, RowState, Unit, code_line, display_spans, doc_rtl, drag_selection, pad,
+    self, Gesture, Interact, PassageProbe, RowState, Unit, code_line, display_spans, doc_rtl, drag_selection, pad,
 };
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::{host_card_element, installed_families, installed_family, pane_font};
 use crate::theme::{RADIUS, RADIUS_SMALL, Theme, UI_FONT, theme};
+
+gpui::actions!(preview, [AddComment]);
+
+/// The binding of a preview-only shortcut (`addComment`), live only while a preview pane is focused.
+pub(crate) fn preview_binding(id: &str, key: &str) -> Option<gpui::KeyBinding> {
+    (id == "addComment").then(|| gpui::KeyBinding::new(key, AddComment, Some("Preview")))
+}
 
 /// The width of a file tab, in UI px.
 pub(crate) const TAB_WIDTH: f32 = 160.0;
@@ -217,6 +232,12 @@ pub(crate) struct PreviewModel {
     pub pdf_pages: HashMap<usize, Arc<RenderImage>>,
     /// The wanted pages of the active PDF whose render failed at the wanted width.
     pub pdf_failed: HashSet<usize>,
+    /// The active markdown file's comments; `None` before its daemon sent them (or not markdown).
+    pub comments: Option<FileComments>,
+    /// Why a Send cannot go now; `None` = it can.
+    pub send_block: Option<SendBlock>,
+    /// A Send reaches a session that holds messages until the user approves them.
+    pub bypass: bool,
 }
 
 /// How long the Undo bar shows after a close.
@@ -259,6 +280,43 @@ pub(crate) enum PreviewEvent {
     /// The PDF pages to render or their width changed (see `PreviewView::pdf_want`, which the workspace reads again
     /// on every renderer tick).
     PdfInView,
+    /// Add a comment on a passage of the active file, sent to the session at once when `send`.
+    AddComment {
+        /// The passage.
+        anchor: comment_anchor::Anchor,
+        /// The comment.
+        text: String,
+        /// Send comment (else Add comment).
+        send: bool,
+    },
+    /// Change the text of an open comment of the active file.
+    EditComment {
+        /// The comment's id.
+        id: String,
+        /// The new text.
+        text: String,
+    },
+    /// Delete an open comment of the active file.
+    DeleteComment(String),
+    /// Make a resolved comment of the active file open again.
+    ReopenComment(String),
+    /// Delete the active file's open and resolved comments (after a confirm).
+    DeleteAllComments,
+    /// Send the active file's open comments.
+    SendComments,
+}
+
+/// Whether the "Add a comment" chip shows: a markdown file, a released selection with something in it, no card open.
+pub(crate) fn chip_shows(markdown: bool, selection: Option<BlockSelection>, dragging: bool, card_open: bool) -> bool {
+    markdown && !dragging && !card_open && selection.is_some_and(|s| s.anchor != s.head)
+}
+
+/// Where the last release of a markdown selection was: relative to the body, and the list's scroll then (the chip
+/// hides once the list scrolled away from it).
+#[derive(Clone, Copy)]
+struct ChipAt {
+    at: (f32, f32),
+    top: ListOffset,
 }
 
 /// A selection inside one block of a markdown document, as byte offsets into the block's text.
@@ -451,6 +509,36 @@ enum BarTarget {
 
 /// The room under a text or markdown body for the text size bar: its height plus its 12 px offset.
 const BAR_ROOM: f32 = 46.0;
+/// The room the floating comments bar takes above the text size bar while the file has comments.
+const COMMENT_BAR_ROOM: f32 = 40.0;
+/// The comments list's width in px at UI scale 1 (narrower in a narrow pane).
+const COMMENT_LIST_WIDTH: f32 = 440.0;
+
+/// About how much of a comments list row is not its text (padding, gap, state pill), in px at UI scale 1.
+const LIST_ROW_CHROME: f32 = 110.0;
+
+/// The comments card shown for a clicked highlight, margin marker or list row.
+struct Viewing {
+    /// The comments it shows, oldest first.
+    ids: Vec<String>,
+    /// Where the click was, relative to the markdown body.
+    at: (f32, f32),
+    /// Opened from the list: the card goes under this row of the document once it is laid out.
+    row: Option<usize>,
+    /// A frame was asked for to lay that row out (once, so a row out of view never keeps frames coming).
+    asked: std::cell::Cell<bool>,
+    /// Opened from the list: where the comment's passage is drawn, so the card opens under it.
+    probe: Option<Rc<PassageProbe>>,
+}
+
+/// The list row of the markdown document where `block` starts: its text, item, code or table row.
+pub(crate) fn row_of_block(doc: &MdDoc, block: usize) -> Option<usize> {
+    doc.rows.iter().position(|row| match &row.kind {
+        RowKind::Text { block: b } | RowKind::Item { block: b, .. } | RowKind::Code { block: b, .. } => *b == block,
+        RowKind::TableRow { cells, .. } => cells.contains(&block),
+        _ => false,
+    })
+}
 
 /// The PDF pages a view wants rendered: in priority order, the first `visible` of them on screen, at `width_px`
 /// device pixels wide.
@@ -687,6 +775,28 @@ pub(crate) struct PreviewView {
     pdf: PdfState,
     /// The zoom last set on each open tab's PDF, by tab id (memory only).
     pdf_kept: HashMap<String, KeptPdf>,
+    /// The comment being written, if the card is open.
+    card: Option<CommentCard>,
+    /// Counts the cards opened, so each fades in once.
+    card_gen: u64,
+    /// Where the chip goes, set when a markdown selection is released.
+    chip_at: Option<ChipAt>,
+    /// Counts the releases that showed the chip, so each fades in once.
+    chip_gen: u64,
+    /// Where the active markdown file's comments are in its document, set with each model.
+    placed: Rc<Vec<Placed>>,
+    /// The comments under the last plain press on text (a release without a selection shows them).
+    pressed_comments: Vec<String>,
+    /// The comments card of a clicked highlight or margin marker.
+    viewing: Option<Viewing>,
+    /// Counts the comments cards opened, so each fades in once.
+    view_gen: u64,
+    /// The comments list (opened from the bar's count) is open.
+    list_open: bool,
+    /// Counts the times the list opened, so each fades in once.
+    list_gen: u64,
+    /// The list shows resolved comments too.
+    show_resolved: bool,
 }
 
 /// Whether `ch` is zero width and belongs to the character before it: combining marks (accents, Hebrew and Arabic
@@ -745,6 +855,34 @@ pub(crate) fn bidi_label(text: &str, right_to_left: bool) -> gpui::AnyElement {
     }
 }
 
+/// Wrapping text written by the user or Claude (a comment, a note) as an element: plain wrapping text unless it has a
+/// right-to-left letter, else its words in a wrapping row (reversed when the text reads right to left), each word with a
+/// non-ASCII character drawn one element per character, so right-to-left letters never reach the shaper as one run.
+/// Words are in display order with `right_to_left` on, as typed with it off; a line break starts a new row.
+pub(crate) fn bidi_text(text: &str, right_to_left: bool) -> gpui::AnyElement {
+    if !text.chars().any(app_core::bidi::is_rtl_letter) {
+        return div().whitespace_normal().child(text.to_string()).into_any_element();
+    }
+    let words = if right_to_left { visual_words(text) } else { logical_words(text) };
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .when(words.rtl, |el| el.flex_row_reverse())
+        .children(words.words.iter().map(|word| {
+            if word.chars.first().is_some_and(|(c, _)| *c == '\n') {
+                return div().w_full().h_0();
+            }
+            let el = div().flex().flex_none();
+            if word.split {
+                el.children(word.chars.iter().map(|(c, _)| div().child(c.to_string())))
+            } else {
+                el.child(word.chars.iter().map(|(c, _)| *c).collect::<String>())
+            }
+        }))
+        .into_any_element()
+}
+
 /// The settings a markdown row's height depends on besides the width.
 #[derive(Clone, Default, PartialEq)]
 struct MdLook {
@@ -759,6 +897,8 @@ struct MdLook {
     flipped: bool,
     /// The measured average width of a body text character, for table columns.
     char_px: f32,
+    /// Rows keep a column for the margin markers.
+    margin: bool,
 }
 
 impl EventEmitter<PreviewEvent> for PreviewView {}
@@ -794,6 +934,9 @@ impl PreviewView {
                 can_open: false,
                 pdf_pages: HashMap::new(),
                 pdf_failed: HashSet::new(),
+                comments: None,
+                send_block: None,
+                bypass: false,
             },
             scroll: UniformListScrollHandle::new(),
             closed_scroll: ScrollHandle::new(),
@@ -826,13 +969,35 @@ impl PreviewView {
             images_in_view: Vec::new(),
             pdf: PdfState::new(),
             pdf_kept: HashMap::new(),
+            card: None,
+            card_gen: 0,
+            chip_at: None,
+            chip_gen: 0,
+            placed: Rc::new(Vec::new()),
+            pressed_comments: Vec::new(),
+            viewing: None,
+            view_gen: 0,
+            list_open: false,
+            list_gen: 0,
+            show_resolved: false,
         }
     }
 
+    /// The tab id and path of the file the open comment card is on; `None` without a card.
+    pub(crate) fn card_file(&self) -> Option<(&str, &Path)> {
+        self.card.as_ref()?;
+        Some((self.model.active.as_deref()?, active_path(&self.model)?))
+    }
+
     /// Show `model`. Scroll and selection stay while the active file is the same (the selection cut to the new line
-    /// count) and start over when it changes.
+    /// count) and start over when it changes; an open comment card stays while the path is the same (a re-send).
     pub(crate) fn set_model(&mut self, model: PreviewModel, cx: &mut Context<Self>) {
         let same_file = model.active == self.model.active;
+        // A re-send or reload of the same path is a new tab id, but comments belong to the path.
+        let same_path = keeps_comments(
+            (self.model.host.as_ref(), active_path(&self.model)),
+            (model.host.as_ref(), active_path(&model)),
+        );
         if !keep_flip(self.model.active.as_deref(), model.active.as_deref()) {
             self.flipped = false;
         }
@@ -844,6 +1009,14 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
+            self.chip_at = None;
+            // A comment belongs to the file it was written on.
+            if !same_path {
+                self.card = None;
+                self.viewing = None;
+                self.list_open = false;
+                self.show_resolved = false;
+            }
             // The PDF tab left keeps its zoom and place for when it is shown again.
             if let (Some(id), Content::Pdf { .. }) = (&self.model.active, &self.model.content) {
                 let place = self.pdf.layout.as_ref().map(|layout| place_at(layout, self.pdf.scroll_pos().1));
@@ -899,6 +1072,13 @@ impl PreviewView {
             self.copied = None;
             self.md_doc = Some(doc.clone());
         }
+        self.placed = Rc::new(match (&self.model.content, &self.model.comments) {
+            (Content::Markdown(doc), Some(file)) => {
+                let blocks: Vec<&str> = doc.blocks.iter().map(|block| block.text.as_str()).collect();
+                place(&blocks, &file.comments)
+            }
+            _ => Vec::new(),
+        });
         // Other content (loading, an error) keeps the selection, so Text -> Loading -> Text on one file still has it.
         if let Content::Text { doc, .. } = &self.model.content {
             self.selection = self.selection.and_then(|selection| {
@@ -1005,6 +1185,7 @@ impl PreviewView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let bottom = if has_text_size { 48. } else { 12. };
+        let bottom = if self.comment_bar_shows() { bottom + COMMENT_BAR_ROOM } else { bottom };
         let generation = self.undo_gen;
         let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
         let card = div()
@@ -1089,6 +1270,7 @@ impl PreviewView {
             mirror,
             flipped: self.flipped,
             char_px,
+            margin: self.has_margin(),
         };
         if self.md_look.as_ref() != Some(&look) {
             if self.md_look.is_some() {
@@ -1136,6 +1318,10 @@ impl PreviewView {
             copied: self.copied.as_ref().map(|(block, _)| *block),
             selection: self.md_selection,
             char_px: look.char_px,
+            placed: self.placed.clone(),
+            focused: Rc::new(self.focused_comments()),
+            probe: self.viewing.as_ref().and_then(|viewing| viewing.probe.clone()),
+            margin: look.margin,
         };
         preview_markdown::row(&doc, ix, &state, theme, cx)
     }
@@ -1195,6 +1381,533 @@ impl PreviewView {
         self.md_selection.is_some_and(|s| s.anchor != s.head)
     }
 
+    /// Open the comment card on the markdown selection (the chip or `addComment`); nothing without a selection or with
+    /// a card already open.
+    pub(crate) fn open_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.card.is_some() {
+            return;
+        }
+        let Content::Markdown(doc) = &self.model.content else { return };
+        let Some(selection) = self.md_selection.filter(|s| s.anchor != s.head) else { return };
+        let blocks: Vec<&str> = doc.blocks.iter().map(|block| block.text.as_str()).collect();
+        if selection.block >= blocks.len() {
+            return;
+        }
+        let anchor = anchor_for(&blocks, selection.block, selection.range());
+        self.card = Some(CommentCard::new(anchor, self.chip_at.map(|chip| chip.at)));
+        self.card_gen += 1;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Add comment, or Send comment with `send`, when that button can be used: the card closes and the selection with
+    /// it.
+    pub(crate) fn submit_card(&mut self, send: bool, cx: &mut Context<Self>) {
+        let Some(card) = &self.card else { return };
+        let buttons = card_buttons(card.field.text(), self.model.send_block.as_ref());
+        // Saving an edit follows the Add rule.
+        if !(if send && card.editing.is_none() { buttons.send } else { buttons.add }) {
+            return;
+        }
+        let Some(card) = self.card.take() else { return };
+        let text = card.field.text().trim().to_string();
+        if let Some(id) = card.editing {
+            cx.emit(PreviewEvent::EditComment { id, text });
+            cx.notify();
+            return;
+        }
+        cx.emit(PreviewEvent::AddComment { anchor: card.anchor, text, send });
+        self.md_selection = None;
+        self.chip_at = None;
+        cx.notify();
+    }
+
+    /// A press at byte `offset` of the card's field, with `clicks` clicks.
+    pub(crate) fn press_card_field(&mut self, offset: usize, clicks: usize, cx: &mut Context<Self>) {
+        if let Some(card) = self.card.as_mut() {
+            card.field.press(offset, clicks);
+            cx.notify();
+        }
+    }
+
+    /// A key while the card is open (`route_key`): Esc closes it, Ctrl+Enter (Cmd on macOS) sends, Enter starts a new
+    /// line, a paste keeps its line breaks, anything else edits the field. `None` without a card (the pane handles the
+    /// key); `Some(false)` for a key the card does not use, which still never reaches the pane's own keys.
+    fn card_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> Option<bool> {
+        let KeyRoute::Card(kind) = route_key(self.card.is_some(), keystroke) else { return None };
+        let card = self.card.as_mut()?;
+        match kind {
+            CardKey::Close => self.card = None,
+            CardKey::Send => self.submit_card(true, cx),
+            CardKey::NewLine => card.field.insert_lines("\n"),
+            CardKey::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    card.field.insert_lines(&text);
+                }
+            }
+            CardKey::Field => {
+                if !field::edit(&mut card.field, keystroke, cx) {
+                    return Some(false);
+                }
+            }
+        }
+        cx.notify();
+        Some(true)
+    }
+
+    /// The left button went up at `position`: a markdown selection with something in it shows the chip there.
+    fn note_release(&mut self, position: Point<Pixels>) {
+        let pressed = std::mem::take(&mut self.pressed_comments);
+        if self.card.is_some() {
+            return;
+        }
+        if !pressed.is_empty() && !self.md_selecting() {
+            self.chip_at = None;
+            self.open_viewing(pressed, position);
+            return;
+        }
+        if !matches!(self.model.content, Content::Markdown(_)) || !self.md_selecting() {
+            self.chip_at = None;
+            return;
+        }
+        let origin = self.md_list.viewport_bounds().origin;
+        let at = (f32::from(position.x - origin.x), f32::from(position.y - origin.y));
+        self.chip_at = Some(ChipAt { at, top: self.md_list.logical_scroll_top() });
+        self.chip_gen += 1;
+    }
+
+    /// Whether the markdown rows keep a column for margin markers: a comment of the file is found in the document.
+    fn has_margin(&self) -> bool {
+        self.placed.iter().any(|placed| matches!(placed.found, Found::At { .. }))
+    }
+
+    /// The ids of the comments whose card is open (the comments card, or the card editing one).
+    fn focused_comments(&self) -> Vec<String> {
+        match (&self.viewing, self.card.as_ref().and_then(|card| card.editing.clone())) {
+            (_, Some(id)) => vec![id],
+            (Some(viewing), None) => viewing.ids.clone(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// Show the comments card for `ids` at the window point `position`.
+    fn open_viewing(&mut self, ids: Vec<String>, position: Point<Pixels>) {
+        let origin = self.md_list.viewport_bounds().origin;
+        let at = (f32::from(position.x - origin.x), f32::from(position.y - origin.y));
+        self.viewing = Some(Viewing { ids, at, row: None, asked: Default::default(), probe: None });
+        self.view_gen += 1;
+        self.list_open = false;
+    }
+
+    /// A press on a margin marker: show its comments (unless a comment is being written).
+    pub(crate) fn view_comments(&mut self, ids: Vec<String>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        cx.emit(PreviewEvent::Focused);
+        if self.card.is_none() {
+            self.chip_at = None;
+            self.open_viewing(ids, position);
+            cx.notify();
+        }
+    }
+
+    /// Edit open comment `id` in the card, where the comments card was.
+    pub(crate) fn start_edit(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(comment) = self.comment(id) else { return };
+        let card = CommentCard::edit(comment, self.viewing.as_ref().map(|viewing| viewing.at));
+        self.card = Some(card);
+        self.card_gen += 1;
+        self.viewing = None;
+        cx.notify();
+    }
+
+    /// Close the card without saving.
+    pub(crate) fn close_card(&mut self, cx: &mut Context<Self>) {
+        self.card = None;
+        cx.notify();
+    }
+
+    /// The active file's comment `id`.
+    fn comment(&self, id: &str) -> Option<&protocol::comments::Comment> {
+        self.model.comments.as_ref()?.comments.iter().find(|comment| comment.id == id)
+    }
+
+    /// Close the comments card and the list; whether one was open.
+    fn close_comment_popups(&mut self) -> bool {
+        let open = self.viewing.is_some() || self.list_open;
+        self.viewing = None;
+        self.list_open = false;
+        open
+    }
+
+    /// Whether the floating comments bar shows: a markdown file with comments, no host card.
+    fn comment_bar_shows(&self) -> bool {
+        matches!(self.model.content, Content::Markdown(_))
+            && self.model.host_card.is_none()
+            && self.model.comments.as_ref().is_some_and(|file| !file.comments.is_empty())
+    }
+
+    /// The floating bar above the text size bar: the counts (a click opens the list) and, while comments wait, Send
+    /// comments (dimmed with the reason when a Send cannot go), with the amber bypass line above it.
+    fn comment_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let file = self.model.comments.as_ref()?;
+        let label = bar_label(file.open_count(), file.sent_count(), file.resolved_count())?;
+        let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
+        let blocked = self.model.send_block.clone();
+        let send = label.send.then(|| {
+            let enabled = blocked.is_none();
+            div()
+                .id("comments-send")
+                .flex_none()
+                .px(theme.ui(12.))
+                .h(theme.ui(24.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(rgb(theme.tokens.accent))
+                .text_color(rgb(theme.tokens.on_accent))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(!enabled, |el| el.opacity(0.45))
+                .when(enabled, |el| {
+                    el.cursor_pointer().on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(PreviewEvent::Focused);
+                        cx.emit(PreviewEvent::SendComments);
+                    }))
+                })
+                .when_some(blocked.map(|block| block.reason()), |el, reason| {
+                    el.tooltip(hover_card::tooltip(plain_card(&reason)))
+                })
+                .child("Send comments")
+        });
+        let pill = div()
+            .id("comments-bar")
+            .flex()
+            .items_center()
+            .gap(theme.ui(10.))
+            .p(theme.ui(4.))
+            .pl(theme.ui(4.))
+            .rounded_full()
+            .bg(rgb(theme.tokens.raised))
+            .border_1()
+            .border_color(rgb(theme.tokens.line))
+            .text_xs()
+            .font_family(UI_FONT)
+            .text_color(rgb(theme.tokens.text))
+            .whitespace_nowrap()
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .id("comments-count")
+                    .px(theme.ui(10.))
+                    .h(theme.ui(24.))
+                    .flex()
+                    .items_center()
+                    .gap(theme.ui(6.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                    .tooltip(hover_card::tooltip(plain_card("Show the comments")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.emit(PreviewEvent::Focused);
+                        this.list_open = !this.list_open;
+                        if this.list_open {
+                            this.list_gen += 1;
+                            this.viewing = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path(crate::assets::COMMENT_ICON)
+                            .size(theme.ui(12.))
+                            .text_color(rgb(theme.tokens.accent)),
+                    )
+                    .child(label.count),
+            )
+            .children(send);
+        let bypass = label.send && self.model.bypass;
+        let bar = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(theme.ui(4.))
+            .when(bypass, |el| {
+                el.child(
+                    div()
+                        .px(theme.ui(8.))
+                        .rounded(px(RADIUS_SMALL))
+                        .bg(rgb(theme.tokens.terminal))
+                        .text_xs()
+                        .font_family(UI_FONT)
+                        .text_color(rgb(amber(theme)))
+                        .child(comment_card::BYPASS_LINE),
+                )
+            })
+            .child(pill);
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(theme.ui(BAR_ROOM + 2.))
+                .flex()
+                .justify_center()
+                .child(crate::theme::fade_in(bar, "comments-bar-fade", crate::theme::FadeKind::Card, animate)),
+        )
+    }
+
+    /// The comments list over the body, above the bar: a row per comment (state tag, text, quote or "passage
+    /// changed"; a click scrolls to its passage) and Show resolved / Hide resolved when some are resolved.
+    fn comment_list(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.list_open {
+            return None;
+        }
+        let file = self.model.comments.as_ref()?;
+        let rows = list_rows(&file.comments, &self.placed, self.show_resolved);
+        let resolved = file.resolved_count();
+        let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
+        let label_rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
+        let width = theme.ui(COMMENT_LIST_WIDTH).min(self.md_list.viewport_bounds().size.width - theme.ui(20.));
+        // The row's padding, gap and state pill come off the text's width.
+        let text_width = (f32::from(width) / theme.ui_scale - LIST_ROW_CHROME).max(0.0);
+        let items = rows.into_iter().enumerate().map(|(n, row)| {
+            let ListRow { id, state, text, quote, block } = row;
+            let place = match block {
+                Some(_) => div().child(bidi_label(&format!("“{}”", comment_card::one_line(&quote)), label_rtl)),
+                None => div().italic().child(PASSAGE_CHANGED),
+            };
+            div()
+                .id(("comment-row", n))
+                .flex()
+                .items_start()
+                .gap(theme.ui(10.))
+                .px(theme.ui(12.))
+                .py(theme.ui(8.))
+                .when(block.is_some(), |el| {
+                    el.cursor_pointer().hover(|style| style.bg(rgb(theme.tokens.surface))).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(block) = block {
+                                this.go_to_comment(block, id.clone(), cx);
+                            }
+                        },
+                    ))
+                })
+                .child(state_pill(state, theme).mt(theme.ui(2.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(bidi_label(
+                            &comment_card::fit_rtl(&comment_card::one_line(&text), text_width, theme.ui_scale),
+                            label_rtl,
+                        )))
+                        .child(place.text_xs().text_color(rgb(theme.tokens.muted)).truncate()),
+                )
+        });
+        let can_delete =
+            !file.deletable_ids().is_empty() && !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add);
+        let delete_all = can_delete.then(|| {
+            div()
+                .id("comments-delete-all")
+                .mt(theme.ui(4.))
+                .px(theme.ui(9.))
+                .h(theme.ui(22.))
+                .flex()
+                .items_center()
+                .rounded(px(RADIUS_SMALL))
+                .border_1()
+                .border_color(rgb(theme.tokens.line))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.tokens.danger))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::DeleteAllComments)))
+                .child("Delete all")
+        });
+        let toggle = (resolved > 0).then(|| {
+            let label =
+                if self.show_resolved { "Hide resolved".to_string() } else { format!("Show resolved ({resolved})") };
+            div()
+                .id("comments-show-resolved")
+                .mt(theme.ui(4.))
+                .px(theme.ui(9.))
+                .h(theme.ui(22.))
+                .flex()
+                .items_center()
+                .self_start()
+                .rounded(px(RADIUS_SMALL))
+                .border_1()
+                .border_color(rgb(theme.tokens.line))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_resolved = !this.show_resolved;
+                    cx.notify();
+                }))
+                .child(label)
+        });
+        let list = div()
+            .id(("comments-list", self.list_gen))
+            .w(width)
+            .max_h(theme.ui(320.))
+            .overflow_y_scroll()
+            .py(theme.ui(6.))
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS))
+            .bg(rgb(theme.tokens.raised))
+            .border_1()
+            .border_color(rgb(theme.tokens.line))
+            .font_family(UI_FONT)
+            .text_sm()
+            .text_color(rgb(theme.tokens.text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(PreviewEvent::Focused);
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+            .children(items)
+            .when(toggle.is_some() || delete_all.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(theme.ui(12.))
+                        .children(toggle)
+                        .child(div().flex_1())
+                        .children(delete_all),
+                )
+            });
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(theme.ui(BAR_ROOM + COMMENT_BAR_ROOM + 6.))
+                .flex()
+                .justify_center()
+                .child(crate::theme::fade_in(
+                    list,
+                    ("comments-list-fade", self.list_gen),
+                    crate::theme::FadeKind::Card,
+                    animate,
+                )),
+        )
+    }
+
+    /// Scroll the document so the row of `block` is at the top, and close the list.
+    fn scroll_to_block(&mut self, block: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.md_doc.as_ref().and_then(|doc| row_of_block(doc, block)) else { return };
+        self.md_list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+        self.list_open = false;
+        cx.notify();
+    }
+
+    /// A list row was clicked: scroll comment `id`'s `block` to the top and open its comments card under the block's
+    /// first line (unless a comment is being written).
+    fn go_to_comment(&mut self, block: usize, id: String, cx: &mut Context<Self>) {
+        let row = self.md_doc.as_ref().and_then(|doc| row_of_block(doc, block));
+        self.scroll_to_block(block, cx);
+        if self.card.is_none() && row.is_some() {
+            self.chip_at = None;
+            let probe = self.placed.iter().find(|placed| placed.id == id).and_then(|placed| match &placed.found {
+                Found::At { block, range } => {
+                    Some(Rc::new(PassageProbe { block: *block, range: range.clone(), found: Default::default() }))
+                }
+                Found::Lost => None,
+            });
+            self.viewing = Some(Viewing { ids: vec![id], at: (0.0, 0.0), row, asked: Default::default(), probe });
+            self.view_gen += 1;
+        }
+    }
+
+    /// Whether the markdown body is drawn right to left (mirrored).
+    fn md_mirror(&self, cx: &App) -> bool {
+        let Content::Markdown(doc) = &self.model.content else { return false };
+        doc_rtl(cx.global::<SettingsStore>().settings().window.right_to_left, doc.rtl, self.flipped)
+    }
+
+    /// The comment card, or the chip under a released selection (hidden once the list scrolled), over the markdown
+    /// body.
+    fn comment_overlay(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let bounds = self.md_list.viewport_bounds();
+        let area = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let settings = cx.global::<SettingsStore>().settings();
+        let animate = settings.animate_ui && window.is_window_active();
+        if let Some(card) = &self.card {
+            let look = CardLook {
+                place: comment_card::card_place(card.at, area, theme.ui_scale),
+                buttons: card_buttons(card.field.text(), self.model.send_block.as_ref()),
+                bypass: self.model.bypass,
+                focused: self.focus_handle.is_focused(window),
+                right_to_left: settings.window.right_to_left,
+                generation: self.card_gen,
+                animate,
+            };
+            return Some(comment_card::card(card, look, theme, cx));
+        }
+        if let Some(viewing) = &self.viewing {
+            let comments: Vec<&protocol::comments::Comment> =
+                viewing.ids.iter().filter_map(|id| self.comment(id)).collect();
+            if comments.is_empty() {
+                return None;
+            }
+            let at = match viewing.row {
+                None => viewing.at,
+                // The row scrolled to the top is laid out in this frame; until then there is nothing to line up with.
+                Some(row) => {
+                    match (self.md_list.bounds_for_item(row), viewing.probe.as_ref().and_then(|p| p.found.get())) {
+                        // Under the passage, from where it starts, once its text was drawn.
+                        (Some(_), Some((x, bottom))) => comment_card::under_passage(
+                            f32::from(x - bounds.origin.x),
+                            f32::from(bottom - bounds.origin.y),
+                            area.0,
+                            theme.ui_scale,
+                        ),
+                        (None, _) | (_, None) if !viewing.asked.replace(true) => {
+                            window.request_animation_frame();
+                            return None;
+                        }
+                        // A passage drawn a character at a time (right to left) is not measured: under its row.
+                        (Some(row), None) => comment_card::list_card_at(
+                            area.0,
+                            preview_markdown::MAX_WIDTH,
+                            16.0,
+                            f32::from(row.bottom() - bounds.origin.y),
+                            theme.ui_scale,
+                            self.md_mirror(cx),
+                        ),
+                        (None, _) => return None,
+                    }
+                }
+            };
+            let look = ThreadLook {
+                place: comment_card::card_place(Some(at), area, theme.ui_scale),
+                can_change: !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add),
+                right_to_left: settings.window.right_to_left,
+                generation: self.view_gen,
+                animate,
+            };
+            return Some(comment_card::thread(&comments, look, theme, cx));
+        }
+        let top = self.md_list.logical_scroll_top();
+        let chip = self
+            .chip_at
+            .filter(|chip| (chip.top.item_ix, chip.top.offset_in_item) == (top.item_ix, top.offset_in_item))?;
+        if !chip_shows(true, self.md_selection, self.dragging, false) {
+            return None;
+        }
+        let key = shortcuts::current("addComment", &settings.shortcuts, Platform::current());
+        let origin = comment_card::chip_place(chip.at, area, theme.ui_scale);
+        Some(comment_card::chip(origin, key.as_deref(), self.chip_gen, animate, theme, cx))
+    }
+
     /// A press or drag on the text of markdown block `block`, at byte `offset` of it.
     pub(crate) fn md_gesture(&mut self, block: usize, offset: usize, gesture: Gesture, cx: &mut Context<Self>) {
         let Content::Markdown(doc) = &self.model.content else { return };
@@ -1210,6 +1923,15 @@ impl PreviewView {
                 let unit = Unit::of(clicks);
                 let origin = if unit == Unit::Char { selection.anchor..selection.anchor } else { selection.range() };
                 self.md_press = Some((unit, origin));
+                self.pressed_comments = if shift || clicks != 1 {
+                    Vec::new()
+                } else {
+                    app_core::comments::highlights(&self.placed, block)
+                        .into_iter()
+                        .filter(|(range, _, _)| range.start <= offset && offset < range.end)
+                        .map(|(_, _, id)| id.to_string())
+                        .collect()
+                };
                 self.md_selection = Some(selection);
                 self.selection = None;
                 self.dragging = true;
@@ -1256,6 +1978,9 @@ impl PreviewView {
 
     /// A left press reached the root view: unless it was on text (or extends with Shift) it clears the selection.
     fn press_elsewhere(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.close_comment_popups() {
+            cx.notify();
+        }
         let on_text = std::mem::take(&mut self.pressed_text);
         if !on_text && !shift && (self.selection.is_some() || self.md_selection.is_some()) {
             self.selection = None;
@@ -2039,6 +2764,8 @@ impl PreviewView {
         let fit = self.tab_fit(theme);
         let view = cx.entity();
         let tabs = fit.shown.iter().filter_map(|&index| self.model.tabs.get(index).map(|tab| (index, tab)));
+        // Only the active file's comments are known: its tab counts the open and sent ones.
+        let waiting = self.model.comments.as_ref().map_or(0, |file| file.open_count() + file.sent_count());
         div()
             .relative()
             .flex_none()
@@ -2122,6 +2849,19 @@ impl PreviewView {
                             .whitespace_nowrap()
                             .child(bidi_label(&tab.name, label_rtl)),
                     )
+                    .when(active && waiting > 0, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(theme.ui(6.))
+                                .rounded_full()
+                                .bg(rgb(theme.tokens.accent))
+                                .text_color(rgb(theme.tokens.on_accent))
+                                .text_size(theme.ui(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .child(waiting.to_string()),
+                        )
+                    })
                     .when(tab.unseen, |row| {
                         row.child(div().flex_none().size(theme.ui(6.)).rounded_full().bg(rgb(theme.tokens.accent)))
                     })
@@ -2232,6 +2972,7 @@ impl PreviewView {
                         view.update(app, |this, cx| this.text_gesture(index, shown, gesture, cx))
                     }),
                     selected,
+                    marks: Vec::new(),
                 };
                 let shown = doc.display(index);
                 let spans = match highlights {
@@ -2356,8 +3097,11 @@ impl PreviewView {
             }
             Content::Loading => div().size_full().into_any_element(),
             Content::Markdown(_) => {
+                let overlay = self.comment_overlay(theme, window, cx);
+                let comment_list = self.comment_list(theme, window, cx);
                 let view = cx.entity();
-                let room = theme.ui(BAR_ROOM);
+                let extra = if self.comment_bar_shows() { COMMENT_BAR_ROOM } else { 0.0 };
+                let room = theme.ui(BAR_ROOM + extra);
                 let theme = scaled.clone();
                 let look = self.md_look.clone().unwrap_or_default();
                 let after = cx.entity();
@@ -2373,6 +3117,8 @@ impl PreviewView {
                         ),
                     )
                     .children(bars)
+                    .children(overlay)
+                    .children(comment_list)
                     // Paints after the list laid out its rows, so the frame's images are complete.
                     .child(
                         canvas(move |_, _, cx| after.update(cx, |this, cx| this.sync_images(cx)), |_, _, _, _| {})
@@ -2660,13 +3406,36 @@ fn muted_line(text: String, theme: &Theme) -> gpui::AnyElement {
     div().text_xs().text_color(rgb(theme.tokens.muted)).child(text).into_any_element()
 }
 
+/// The path of the active tab's file; `None` with no active tab (or a holding pane, which has no tab row).
+fn active_path(model: &PreviewModel) -> Option<&Path> {
+    let id = model.active.as_deref()?;
+    model.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.path.as_path())
+}
+
+/// Whether the comment card, the comments card and the list stay when the active file changes from `old` to `new`
+/// (each `(host, path)`): only for the same file on the same host, such as a re-send of it, since a comment is on a
+/// path.
+pub(crate) fn keeps_comments(old: (Option<&HostId>, Option<&Path>), new: (Option<&HostId>, Option<&Path>)) -> bool {
+    old.1.is_some() && old == new
+}
+
+/// The tab to make active after file `sent` (`(id, path)`) arrived, in a pane whose comment card is open on `card`
+/// (`(id, path)` of its file; `None` = no card): the sent file, unless that would leave the file of a half-written
+/// comment; then the card's own tab, kept active by its id (the new tab stays unseen).
+pub(crate) fn tab_after_send<'a>(card: Option<(&'a str, &Path)>, sent: (&'a str, &Path)) -> &'a str {
+    match card {
+        Some((id, path)) if path != sent.1 => id,
+        _ => sent.0,
+    }
+}
+
 /// Whether the flip toggle survives a model change: a reload of the same file keeps it, another file (or none) resets.
 pub(crate) fn keep_flip(old_active: Option<&str>, new_active: Option<&str>) -> bool {
     old_active.is_some() && old_active == new_active
 }
 
 /// A hover card with only a title.
-fn plain_card(title: &str) -> HoverCard {
+pub(crate) fn plain_card(title: &str) -> HoverCard {
     HoverCard {
         title: title.to_string(),
         status: None,
@@ -2697,6 +3466,7 @@ impl Render for PreviewView {
             && matches!(self.model.content, Content::Markdown(_) | Content::Text { .. } | Content::Pdf { .. });
         let is_pdf = matches!(self.model.content, Content::Pdf { .. });
         let undo_label = self.undo.as_ref().map(|(label, _, _)| label.clone());
+        let comment_bar = if self.comment_bar_shows() { self.comment_bar(&theme, window, cx) } else { None };
         let body = match host_card {
             Some(card) => host_card_element(
                 card,
@@ -2713,8 +3483,20 @@ impl Render for PreviewView {
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &AddComment, window, cx| this.open_card(window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if let Some(handled) = this.card_key(&event.keystroke, cx) {
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 let key = &event.keystroke;
+                if key.key == "escape" && !key.modifiers.modified() && this.close_comment_popups() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 let ctrl_only =
                     key.modifiers.control && !key.modifiers.shift && !key.modifiers.alt && !key.modifiers.platform;
                 if (key.key == "w" || key.key == "d") && ctrl_only {
@@ -2765,15 +3547,17 @@ impl Render for PreviewView {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     this.end_drag();
+                    this.note_release(event.position);
                     cx.notify();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     this.end_drag();
+                    this.note_release(event.position);
                     cx.notify();
                 }),
             )
@@ -2791,6 +3575,7 @@ impl Render for PreviewView {
                     .min_h_0()
                     .bg(rgb(theme.tokens.terminal))
                     .child(body)
+                    .children(comment_bar)
                     .when_some(undo_label, |pane, label| {
                         pane.child(self.undo_bar(&label, has_text_size, &theme, window, cx))
                     })
@@ -2943,12 +3728,65 @@ mod tests {
     }
 
     #[test]
+    fn a_block_scrolls_to_its_row() {
+        let doc = preview_doc::markdown::parse(
+            "# Title\n\npara\n\n- item\n\n```\ncode\n```\n\n| a | b |\n|---|---|\n| c | d |\n",
+            Path::new("/"),
+        );
+        let text = |needle: &str| doc.blocks.iter().position(|block| block.text == needle).unwrap();
+        for needle in ["Title", "para", "item", "code", "d"] {
+            let row = row_of_block(&doc, text(needle)).unwrap_or_else(|| panic!("{needle} has a row"));
+            let blocks: Vec<usize> = match &doc.rows[row].kind {
+                RowKind::Text { block } | RowKind::Item { block, .. } | RowKind::Code { block, .. } => vec![*block],
+                RowKind::TableRow { cells, .. } => cells.clone(),
+                _ => Vec::new(),
+            };
+            assert!(blocks.contains(&text(needle)), "{needle}");
+        }
+        assert_eq!(row_of_block(&doc, 999), None);
+    }
+
+    #[test]
     fn the_flip_resets_on_another_file_but_not_on_reload() {
         assert!(keep_flip(Some("a.md"), Some("a.md")));
         assert!(!keep_flip(Some("a.md"), Some("b.md")));
         assert!(!keep_flip(Some("a.md"), None));
         assert!(!keep_flip(None, Some("a.md")));
         assert!(!keep_flip(None, None));
+    }
+
+    #[test]
+    fn comments_stay_on_a_resend_of_the_same_file_only() {
+        let local = HostId::local();
+        let other = HostId::named("box");
+        let plan = Path::new("/w/plan.md");
+        let notes = Path::new("/w/notes.md");
+        assert!(keeps_comments((Some(&local), Some(plan)), (Some(&local), Some(plan))), "a re-send: new id, same path");
+        assert!(!keeps_comments((Some(&local), Some(plan)), (Some(&local), Some(notes))), "another file");
+        assert!(!keeps_comments((Some(&local), Some(plan)), (Some(&other), Some(plan))), "same path, other host");
+        assert!(!keeps_comments((Some(&local), Some(plan)), (Some(&local), None)), "no file now");
+        assert!(!keeps_comments((Some(&local), None), (Some(&local), None)), "no file before or after");
+    }
+
+    #[test]
+    fn a_send_never_moves_the_pane_away_from_an_open_card() {
+        let plan = Path::new("/w/plan.md");
+        let notes = Path::new("/w/notes.md");
+        assert_eq!(tab_after_send(None, ("t2:0", notes)), "t2:0", "no card: jump to the sent file");
+        assert_eq!(tab_after_send(Some(("t1:0", plan)), ("t2:0", plan)), "t2:0", "a re-send of the card's file");
+        assert_eq!(tab_after_send(Some(("t1:0", plan)), ("t2:0", notes)), "t1:0", "another file: the card's tab stays");
+    }
+
+    #[test]
+    fn chip_shows_only_for_nonempty_markdown_selection() {
+        let sel = |anchor, head| Some(BlockSelection { block: 1, anchor, head });
+        assert!(chip_shows(true, sel(2, 9), false, false), "a released selection in markdown");
+        assert!(chip_shows(true, sel(9, 2), false, false), "either direction");
+        assert!(!chip_shows(true, sel(4, 4), false, false), "a caret is not a selection");
+        assert!(!chip_shows(true, None, false, false), "no selection");
+        assert!(!chip_shows(false, sel(2, 9), false, false), "not markdown");
+        assert!(!chip_shows(true, sel(2, 9), true, false), "still dragging");
+        assert!(!chip_shows(true, sel(2, 9), false, true), "the card is open");
     }
 
     #[test]

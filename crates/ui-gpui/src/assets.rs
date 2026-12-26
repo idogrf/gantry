@@ -76,6 +76,9 @@ pub(crate) const COPY_ICON: &str = "icons/copy.svg";
 /// The preview header's flip text direction button (two opposite arrows), drawn by `preview_view`.
 pub(crate) const DIRECTION_ICON: &str = "icons/direction.svg";
 
+/// The comment chip's icon (a speech bubble), drawn by `comment_card`.
+pub(crate) const COMMENT_ICON: &str = "icons/comment.svg";
+
 /// The app icon in color, drawn next to the name in the title bar (a picture, not a tinted icon like the others).
 pub(crate) const LOGO: &str = "icons/gantry.png";
 
@@ -113,6 +116,7 @@ impl AssetSource for Assets {
             OPEN_EXTERNAL_ICON => Some(include_bytes!("../assets/icons/open-external.svg")),
             COPY_ICON => Some(include_bytes!("../assets/icons/copy.svg")),
             DIRECTION_ICON => Some(include_bytes!("../assets/icons/direction.svg")),
+            COMMENT_ICON => Some(include_bytes!("../assets/icons/comment.svg")),
             LOGO => Some(include_bytes!("../assets/icons/gantry.png")),
             _ => None,
         };
@@ -165,6 +169,7 @@ mod tests {
             RESET_ICON,
             COPY_ICON,
             GLOBE_ICON,
+            COMMENT_ICON,
         ] {
             let bytes = Assets.load(icon).unwrap().expect("embedded");
             assert!(std::str::from_utf8(&bytes).unwrap().starts_with("<svg"), "{icon}");

@@ -11,6 +11,7 @@ use app_core::settings::Settings;
 use app_core::shortcuts::{self, Platform};
 
 use crate::launcher_view::LauncherBrowse;
+use crate::preview_view::preview_binding;
 use crate::terminal_view::terminal_binding;
 
 impl WorkspaceView {
@@ -115,7 +116,9 @@ impl WorkspaceView {
 pub(crate) fn all_bindings(settings: &Settings, platform: Platform) -> Vec<gpui::KeyBinding> {
     shortcuts::bindings(&settings.shortcuts, platform)
         .into_iter()
-        .filter_map(|(id, key)| workspace_binding(id, &key).or_else(|| terminal_binding(id, &key)))
+        .filter_map(|(id, key)| {
+            workspace_binding(id, &key).or_else(|| terminal_binding(id, &key)).or_else(|| preview_binding(id, &key))
+        })
         // Browse inside the launcher; its own context wins over the Workspace binding of the same chord (Cmd+O on macOS).
         .chain([gpui::KeyBinding::new("secondary-o", LauncherBrowse, Some("Launcher"))])
         .collect()
@@ -225,6 +228,16 @@ mod tests {
         assert_eq!(action_in(&bindings, "ctrl-alt-s"), Some("workspace::ToggleSidebar"));
         assert_eq!(action_in(&bindings, "ctrl-shift-b"), None);
         assert_eq!(action_in(&bindings, "ctrl-shift-f"), Some("workspace::FindSession"), "others keep theirs");
+    }
+
+    #[test]
+    fn add_comment_is_bound_only_in_the_preview() {
+        let bindings = all_bindings(&Settings::default(), Platform::Linux);
+        let binding = bindings.iter().find(|b| b.action().name() == "preview::AddComment").expect("bound by default");
+        let keystroke = Keystroke::parse("ctrl-m").unwrap();
+        assert_eq!(binding.match_keystrokes(std::slice::from_ref(&keystroke)), Some(false));
+        let context = binding.predicate().map(|predicate| predicate.to_string());
+        assert_eq!(context.as_deref(), Some("Preview"));
     }
 
     #[test]

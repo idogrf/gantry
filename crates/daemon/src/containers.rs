@@ -323,6 +323,7 @@ mod tests {
             container_id: container_id.map(Into::into),
             claude_dir: None,
             last_prompt: None,
+            permission_mode: None,
         }
     }
 

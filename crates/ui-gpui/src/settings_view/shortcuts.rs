@@ -251,7 +251,7 @@ impl SettingsView {
         // A key taken from the terminal is marked: amber outline and `!`.
         let taken = !recording
             && shortcuts::current(id, &settings.shortcuts, platform)
-                .is_some_and(|keystroke| shortcuts::takes_from_terminal(&keystroke));
+                .is_some_and(|keystroke| shortcuts::takes_from_terminal(&keystroke, id));
         let warn = theme.tone(Tone::NeedsInput).dot;
         let key_text = if recording { "Press keys…".to_string() } else { shown(settings, action, platform) };
         let key_ink = if recording {

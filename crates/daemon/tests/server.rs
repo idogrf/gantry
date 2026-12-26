@@ -789,6 +789,7 @@ async fn mcp_resolve_reaches_the_gui_within_two_ticks() {
 
 /// A fake Claude (Unix shell script) running session `s1`: it writes its pid file into `config` and, when `socket` is
 /// given, the hook's record of that messaging socket into `sockets`, then stays alive.
+#[cfg(target_os = "linux")]
 fn fake_session_claude(
     dir: &std::path::Path,
     config: &std::path::Path,
@@ -818,6 +819,7 @@ fn fake_session_claude(
 
 /// A daemon indexing `<tmp>/config`, with a pane running the fake Claude of session `s1` (`preview` = started with
 /// the plugin), once the index sees it running in that pane.
+#[cfg(target_os = "linux")]
 async fn running_session(
     tmp: &std::path::Path,
     preview: bool,
@@ -852,6 +854,7 @@ async fn running_session(
 
 /// A messaging socket that collects what one connection writes. A plain thread, so a test that fails before the
 /// daemon connects does not wait for it.
+#[cfg(target_os = "linux")]
 fn listen(path: &std::path::Path) -> tokio::sync::oneshot::Receiver<String> {
     use std::io::Read;
     let listener = std::os::unix::net::UnixListener::bind(path).unwrap();

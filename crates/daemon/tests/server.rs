@@ -789,7 +789,6 @@ async fn mcp_resolve_reaches_the_gui_within_two_ticks() {
 
 /// A fake Claude (Unix shell script) running session `s1`: it writes its pid file into `config` and, when `socket` is
 /// given, the hook's record of that messaging socket into `sockets`, then stays alive.
-#[cfg(target_os = "linux")]
 fn fake_session_claude(
     dir: &std::path::Path,
     config: &std::path::Path,
@@ -819,7 +818,6 @@ fn fake_session_claude(
 
 /// A daemon indexing `<tmp>/config`, with a pane running the fake Claude of session `s1` (`preview` = started with
 /// the plugin), once the index sees it running in that pane.
-#[cfg(target_os = "linux")]
 async fn running_session(
     tmp: &std::path::Path,
     preview: bool,
@@ -854,7 +852,6 @@ async fn running_session(
 
 /// A messaging socket that collects what one connection writes. A plain thread, so a test that fails before the
 /// daemon connects does not wait for it.
-#[cfg(target_os = "linux")]
 fn listen(path: &std::path::Path) -> tokio::sync::oneshot::Receiver<String> {
     use std::io::Read;
     let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
@@ -895,7 +892,6 @@ async fn send_to_ended_session_fails_and_stays_open() {
     assert_eq!(comments[0].state, protocol::comments::CommentState::Open);
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn send_to_pane_without_plugin_fails() {
     let tmp = tempfile::tempdir().unwrap();
@@ -906,7 +902,6 @@ async fn send_to_pane_without_plugin_fails() {
     assert_eq!(c.send_failure().await, "This session can't receive comments");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn send_marks_sent() {
     let tmp = tempfile::tempdir().unwrap();
@@ -929,7 +924,6 @@ async fn send_marks_sent() {
     assert!(text.contains("first") && text.contains("second"), "{text}");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_delete_waits_for_the_send_in_flight() {
     use std::io::Read;
@@ -966,7 +960,6 @@ async fn a_delete_waits_for_the_send_in_flight() {
     assert_eq!(comments[0].id, "c1");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn add_with_send_to_sends_in_one_step() {
     let tmp = tempfile::tempdir().unwrap();

@@ -534,17 +534,29 @@ async fn start_plugin_server_indexing(
     Harness { paths, server, _dir: dir }
 }
 
+/// Write an executable script. A child process writes it: a handle open in this process could be inherited by a fork of
+/// another test thread, and starting the script would then fail with "Text file busy".
+fn write_script(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut sh = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success(), "could not write {}", path.display());
+}
+
 /// A fake `claude` (a shell script, so Unix only): `--version` prints `version`, any other run writes its arguments,
 /// one per line, to `args` and stays alive for a while.
 fn fake_claude(dir: &std::path::Path, version: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let (script, args) = (dir.join("claude"), dir.join("args"));
     let body = format!(
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{version}'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > '{}'\nsleep 5\n",
         args.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&script, &body);
     (script, args)
 }
 
@@ -656,15 +668,13 @@ async fn no_flags_for_a_wrapper_without_a_version() {
 
 #[tokio::test]
 async fn pane_starts_when_the_version_probe_hangs() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let (script, args) = (tmp.path().join("claude"), tmp.path().join("args"));
     let body = format!(
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  sleep 10\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > '{}'\nsleep 5\n",
         args.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&script, &body);
     let h = start_plugin_server(std::env::vars().collect(), &tmp.path().join("plugin")).await;
     let mut c = TestClient::connect(&h.paths).await;
     let start = std::time::Instant::now();
@@ -731,11 +741,10 @@ impl TestClient {
         check: impl Fn(&[protocol::comments::Comment]) -> bool,
     ) -> Vec<protocol::comments::Comment> {
         loop {
-            if let DaemonMessage::Comments { path: got, comments } = self.control().await
-                && got == path
-                && check(&comments)
-            {
-                return comments;
+            match self.control().await {
+                DaemonMessage::Comments { path: got, comments } if got == path && check(&comments) => return comments,
+                DaemonMessage::CommentSendFailed { reason, .. } => panic!("the send failed: {reason}"),
+                _ => {}
             }
         }
     }
@@ -795,7 +804,6 @@ fn fake_session_claude(
     sockets: &std::path::Path,
     socket: Option<&std::path::Path>,
 ) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = dir.join("claude");
     let record = socket.map_or(String::new(), |socket| {
         format!(
@@ -811,8 +819,7 @@ fn fake_session_claude(
          sleep 30\n",
         c = config.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&script, &body);
     script
 }
 

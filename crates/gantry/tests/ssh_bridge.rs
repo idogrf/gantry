@@ -79,8 +79,7 @@ fn setup(profile: &str, fake: Fake) -> Env {
         script.push_str(&format!("unset GANTRY_ASKPASS_SOCKET\nexec '{GANTRY}' bridge\n"));
     }
     let path = dir.path().join("fake-ssh");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&path, &script);
     Env { dir, fake: path }
 }
 
@@ -415,10 +414,19 @@ fn remote_spec(env: &Env, command: &str) -> SshHostSpec {
     }
 }
 
+/// Write an executable script. A child process writes it: a handle open in this process could be inherited by a fork of
+/// another test thread, and starting the script would then fail with "Text file busy".
 fn write_script(path: &std::path::Path, text: &str) {
+    use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut sh = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success(), "could not write {}", path.display());
 }
 
 fn uname() -> String {

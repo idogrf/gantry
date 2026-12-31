@@ -170,13 +170,17 @@ pub fn merge_records<'a>(scans: impl IntoIterator<Item = &'a Arc<Vec<SessionReco
 pub fn spawn_indexer(config: PathBuf, tx: tokio::sync::watch::Sender<Option<Arc<Vec<SessionRecord>>>>) {
     let spawned = std::thread::Builder::new().name("claude-index".into()).spawn(move || {
         let (wake_tx, wake) = std::sync::mpsc::channel();
-        let _watcher = claude_index::watch::watch(&config, move || {
+        let mut watcher = claude_index::watch::watch(&config, move || {
             let _ = wake_tx.send(());
         })
         .map_err(|err| tracing::warn!("watching {} failed: {err}", config.display()))
         .ok();
         let mut index = Index::new(config, LocalHost::new());
         loop {
+            if let Some(Err(err)) = watcher.as_mut().map(|watcher| watcher.refresh()) {
+                tracing::warn!("watching for new session folders failed: {err}");
+                watcher = None;
+            }
             let records = index.scan();
             let changed = tx.borrow().as_deref().is_none_or(|old| *old != records);
             if changed && tx.send(Some(Arc::new(records))).is_err() {
@@ -205,6 +209,26 @@ pub fn spawn_indexer(config: PathBuf, tx: tokio::sync::watch::Sender<Option<Arc<
 mod tests {
     use super::*;
     use protocol::message::ContainerPlace;
+
+    /// The first Claude run in a new config dir creates its folders while the indexer already runs.
+    #[test]
+    fn a_session_in_a_folder_created_later_is_seen_before_the_next_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        spawn_indexer(dir.path().to_path_buf(), tx);
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(3), "{what} took longer than a rescan may");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("the first scan", &|| rx.borrow().is_some());
+        std::fs::create_dir_all(dir.path().join("projects/-work")).unwrap();
+        let line = serde_json::json!({"type": "user", "cwd": "/work", "message": {"content": "hello"}});
+        std::fs::write(dir.path().join("projects/-work/s1.jsonl"), format!("{line}\n")).unwrap();
+        wait("the transcript", &|| rx.borrow().as_ref().is_some_and(|list| !list.is_empty()));
+    }
 
     /// `resolve` with no containers known and no container processes marked.
     fn plain(records: &[SessionRecord], panes: &[PaneSession], gone: &[Gone]) -> Vec<SessionInfo> {

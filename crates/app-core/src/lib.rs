@@ -4,6 +4,7 @@ pub mod attention;
 pub mod bidi;
 pub mod color_math;
 pub mod comment_anchor;
+pub mod comment_message;
 pub mod comments;
 pub mod dialogs;
 pub mod dir_complete;

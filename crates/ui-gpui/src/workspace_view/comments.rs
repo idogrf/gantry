@@ -7,11 +7,12 @@ use std::path::PathBuf;
 
 use app_core::attention::AlertKind;
 use app_core::comment_anchor::Anchor;
+use app_core::comment_message::{copy_path, copy_text};
 use app_core::comments::{FileComments, SendBlock, bypass_warning, new_comment, send_target, watch_paths};
 use app_core::dialogs;
 use app_core::preview::{FileKind, kind_of};
 use app_core::split_tree::NodeId;
-use gpui::{App, Context, Window};
+use gpui::{App, ClipboardItem, Context, Window};
 use protocol::comments::Comment;
 use protocol::host::HostId;
 
@@ -220,6 +221,18 @@ impl WorkspaceView {
                 }
             }
             Err(block) => self.comment_blocked(leaf, &host, &path, &block, window, cx),
+        }
+    }
+
+    /// Put every open comment of preview `leaf`'s active file on the clipboard as one message, to paste into a session
+    /// a Send cannot reach. They stay open.
+    pub(super) fn copy_comments(&mut self, leaf: NodeId, cx: &mut Context<Self>) {
+        let Some((key, id)) = self.active_file(leaf, cx) else { return };
+        let Some(file) = self.file_comments(leaf, cx) else { return };
+        let path = copy_path(&key.path, &key.host, self.sidebar.read(cx).sessions());
+        let source = self.source_of(leaf, &id, cx);
+        if let Some(text) = copy_text(&path, source.as_deref(), &file.comments) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 

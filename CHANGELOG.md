@@ -5,6 +5,9 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- **Copy comments** - Copy all open comments on a previewed file from the comment bar and paste them into any session, such as one in a dev container.
+
 ## [0.18.0] - 2026-12-26
 
 **TL;DR** Two new ways to work with files in Gantry:

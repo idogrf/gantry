@@ -304,6 +304,8 @@ pub(crate) enum PreviewEvent {
     DeleteAllComments,
     /// Send the active file's open comments.
     SendComments,
+    /// Copy the active file's open comments as one message.
+    CopyComments,
 }
 
 /// Whether the "Add a comment" chip shows: a markdown file, a released selection with something in it, no card open.
@@ -751,6 +753,8 @@ pub(crate) struct PreviewView {
     md_estimate: Option<(f32, f32)>,
     /// The code block whose Copy button shows `Copied`, with the timer that puts the label back.
     copied: Option<(usize, Task<()>)>,
+    /// The comment bar's copy button shows `Copied`: the timer that puts the icon back.
+    comments_copied: Option<Task<()>>,
     /// The Undo bar: its text, the number of the close it belongs to and the timer that hides it.
     undo: Option<(String, u64, Task<()>)>,
     /// Counts the closes shown, so an old timer never hides a newer bar.
@@ -956,6 +960,7 @@ impl PreviewView {
             md_list: ListState::new(0, ListAlignment::Top, px(400.)),
             md_doc: None,
             copied: None,
+            comments_copied: None,
             undo: None,
             undo_gen: 0,
             undo_fading: false,
@@ -1009,6 +1014,7 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
+            self.comments_copied = None;
             self.chip_at = None;
             // A comment belongs to the file it was written on.
             if !same_path {
@@ -1121,6 +1127,22 @@ impl PreviewView {
             .ok();
         });
         self.copied = Some((block, timer));
+        cx.notify();
+    }
+
+    /// Ask for the open comments on the clipboard and show `Copied` in the comment bar for 1.5 s.
+    fn copy_comments(&mut self, cx: &mut Context<Self>) {
+        cx.emit(PreviewEvent::Focused);
+        cx.emit(PreviewEvent::CopyComments);
+        // A second click replaces the timer: dropping the old task cancels it.
+        self.comments_copied = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                this.comments_copied = None;
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -1545,8 +1567,8 @@ impl PreviewView {
             && self.model.comments.as_ref().is_some_and(|file| !file.comments.is_empty())
     }
 
-    /// The floating bar above the text size bar: the counts (a click opens the list) and, while comments wait, Send
-    /// comments (dimmed with the reason when a Send cannot go), with the amber bypass line above it.
+    /// The floating bar above the text size bar: the counts (a click opens the list) and, while comments wait, a copy
+    /// button and Send comments (dimmed with the reason when a Send cannot go), with the amber bypass line above it.
     fn comment_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let file = self.model.comments.as_ref()?;
         let label = bar_label(file.open_count(), file.sent_count(), file.resolved_count())?;
@@ -1576,6 +1598,26 @@ impl PreviewView {
                     el.tooltip(hover_card::tooltip(plain_card(&reason)))
                 })
                 .child("Send comments")
+        });
+        let copy = label.send.then(|| {
+            let button = div()
+                .id("comments-copy")
+                .flex_none()
+                .px(theme.ui(8.))
+                .h(theme.ui(24.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                .tooltip(hover_card::tooltip(plain_card("Copy comments")))
+                .on_click(cx.listener(|this, _, _, cx| this.copy_comments(cx)));
+            if self.comments_copied.is_some() {
+                button.child("Copied")
+            } else {
+                let icon = svg().path(crate::assets::COPY_ICON).size(theme.ui(12.));
+                button.child(icon.text_color(rgb(theme.tokens.muted)))
+            }
         });
         let pill = div()
             .id("comments-bar")
@@ -1623,6 +1665,7 @@ impl PreviewView {
                     )
                     .child(label.count),
             )
+            .children(copy)
             .children(send);
         let bypass = label.send && self.model.bypass;
         let bar = div()

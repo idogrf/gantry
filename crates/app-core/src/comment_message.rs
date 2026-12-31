@@ -205,7 +205,7 @@ mod tests {
         sessions.replace(
             &HostId::local(),
             vec![
-                container_session("app", running.clone(), "/r/app"),
+                container_session("app", running, "/r/app"),
                 container_session("web", running, "/r/app/web"),
                 container_session("old", SessionState::Closed, "/r/old"),
             ],

@@ -7,6 +7,7 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 - **Copy comments** - Copy all open comments on a previewed file from the comment bar and paste them into any session, such as one in a dev container.
+- **Delete one comment from the list** - Each open or resolved comment in the comment bar's list has an × that deletes it, also when its text is no longer in the file.
 
 ## [0.18.0] - 2026-12-26
 

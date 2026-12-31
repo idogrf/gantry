@@ -516,8 +516,8 @@ const COMMENT_BAR_ROOM: f32 = 40.0;
 /// The comments list's width in px at UI scale 1 (narrower in a narrow pane).
 const COMMENT_LIST_WIDTH: f32 = 440.0;
 
-/// About how much of a comments list row is not its text (padding, gap, state pill), in px at UI scale 1.
-const LIST_ROW_CHROME: f32 = 110.0;
+/// About how much of a comments list row is not its text (padding, gaps, state pill, ×), in px at UI scale 1.
+const LIST_ROW_CHROME: f32 = 136.0;
 
 /// The comments card shown for a clicked highlight, margin marker or list row.
 struct Viewing {
@@ -1085,6 +1085,9 @@ impl PreviewView {
             }
             _ => Vec::new(),
         });
+        if self.model.comments.as_ref().is_some_and(|file| file.comments.is_empty()) {
+            self.list_open = false;
+        }
         // Other content (loading, an error) keeps the selection, so Text -> Loading -> Text on one file still has it.
         if let Content::Text { doc, .. } = &self.model.content {
             self.selection = self.selection.and_then(|selection| {
@@ -1699,7 +1702,7 @@ impl PreviewView {
     }
 
     /// The comments list over the body, above the bar: a row per comment (state tag, text, quote or "passage
-    /// changed"; a click scrolls to its passage) and Show resolved / Hide resolved when some are resolved.
+    /// changed"; a click scrolls to its passage; an × deletes an open or resolved one) and Show resolved / Hide resolved when some are resolved.
     fn comment_list(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if !self.list_open {
             return None;
@@ -1710,10 +1713,36 @@ impl PreviewView {
         let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
         let label_rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
         let width = theme.ui(COMMENT_LIST_WIDTH).min(self.md_list.viewport_bounds().size.width - theme.ui(20.));
-        // The row's padding, gap and state pill come off the text's width.
+        // The row's padding, gaps, state pill and × come off the text's width.
         let text_width = (f32::from(width) / theme.ui_scale - LIST_ROW_CHROME).max(0.0);
+        // A host that is away takes no changes.
+        let can_change = !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add);
         let items = rows.into_iter().enumerate().map(|(n, row)| {
-            let ListRow { id, state, text, quote, block } = row;
+            let ListRow { id, state, text, quote, block, deletable } = row;
+            let delete = (deletable && can_change).then(|| {
+                let id = id.clone();
+                div()
+                    .id(("comment-row-delete", n))
+                    .flex_none()
+                    .mt(theme.ui(2.))
+                    .size(theme.ui(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SMALL))
+                    .cursor_pointer()
+                    // Red like the file tabs' close button.
+                    .hover(|style| style.bg(rgba((theme.tokens.danger << 8) | 0x24)))
+                    .tooltip(hover_card::tooltip(plain_card("Delete comment")))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        // Not a click on the row, which goes to the passage.
+                        cx.stop_propagation();
+                        cx.emit(PreviewEvent::DeleteComment(id.clone()));
+                    }))
+                    .child(
+                        svg().path(CLOSE_ICON).size(theme.ui(10.)).text_color(rgba((theme.tokens.danger << 8) | 0xc7)),
+                    )
+            });
             let place = match block {
                 Some(_) => div().child(bidi_label(&format!("“{}”", comment_card::one_line(&quote)), label_rtl)),
                 None => div().italic().child(PASSAGE_CHANGED),
@@ -1745,9 +1774,9 @@ impl PreviewView {
                         )))
                         .child(place.text_xs().text_color(rgb(theme.tokens.muted)).truncate()),
                 )
+                .children(delete)
         });
-        let can_delete =
-            !file.deletable_ids().is_empty() && !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add);
+        let can_delete = !file.deletable_ids().is_empty() && can_change;
         let delete_all = can_delete.then(|| {
             div()
                 .id("comments-delete-all")

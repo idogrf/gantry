@@ -9,6 +9,9 @@ and the version follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Copy comments** - Copy all open comments on a previewed file from the comment bar and paste them into any session, such as one in a dev container.
 - **Delete one comment from the list** - Each open or resolved comment in the comment bar's list has an × that deletes it, also when its text is no longer in the file.
 
+### Fixed
+- **Session status with a new Claude folder** - The first sessions in a Claude config folder that was just created no longer show their status up to 5 seconds late. Needs a daemon restart.
+
 ## [0.18.0] - 2026-12-26
 
 **TL;DR** Two new ways to work with files in Gantry:

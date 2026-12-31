@@ -1159,7 +1159,7 @@ impl WorkspaceView {
 
     /// The text of file `id` of preview `leaf` when it is text or markdown: from its decoded content, or, for a file
     /// that is not the active one and so not decoded, from the cached bytes.
-    fn source_of(&self, leaf: NodeId, id: &str, cx: &App) -> Option<String> {
+    pub(super) fn source_of(&self, leaf: NodeId, id: &str, cx: &App) -> Option<String> {
         let host = self.workspace.leaves.get(&leaf)?.host.clone();
         let file =
             self.workspace.preview_files(leaf, self.sidebar.read(cx).sessions()).into_iter().find(|f| f.id == id)?;
@@ -1626,6 +1626,7 @@ impl WorkspaceView {
             PreviewEvent::ReopenComment(id) => self.reopen_comment(leaf, id, cx),
             PreviewEvent::DeleteAllComments => self.confirm_delete_all(leaf, window, cx),
             PreviewEvent::SendComments => self.send_comments(leaf, window, cx),
+            PreviewEvent::CopyComments => self.copy_comments(leaf, cx),
         }
     }
 }

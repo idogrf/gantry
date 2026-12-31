@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use app_core::comment_message::list_text;
 use protocol::comments::Comment;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -70,85 +71,12 @@ fn derived(_pid: u32) -> Option<SocketRecord> {
     None
 }
 
-/// The longest quote a message repeats, in characters; a longer one is cut with `…` (the line number points to it).
-pub const MAX_QUOTE_CHARS: usize = 100;
-
 /// The message that carries `comments` on the file at `path` to Claude; `source` is the file's text when it could be
 /// read, for the line each passage is on.
 pub fn compose(path: &Path, source: Option<&str>, comments: &[Comment]) -> String {
-    let count = comments.len();
-    let noun = if count == 1 { "comment" } else { "comments" };
-    let mut text = format!("[Gantry review] {count} {noun} on {}:\n", path.display());
-    for comment in comments {
-        let place = match source.and_then(|source| passage_lines(source, comment)) {
-            Some((first, last)) if first == last => format!("line {first} · "),
-            Some((first, last)) => format!("lines {first}-{last} · "),
-            None => String::new(),
-        };
-        let quote = short_quote(&comment.quote);
-        text.push_str(&format!("\n{} · {place}on \"{quote}\"\n{}\n", comment.id, comment.text));
-    }
+    let mut text = list_text(path, source, comments);
     text.push_str("\nAddress each, then call resolve_comment with its id and a one-line note of what you did.");
     text
-}
-
-/// `quote` on one line, cut at `MAX_QUOTE_CHARS` characters with `…`.
-fn short_quote(quote: &str) -> String {
-    let one_line = quote.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= MAX_QUOTE_CHARS {
-        return one_line;
-    }
-    let cut: String = one_line.chars().take(MAX_QUOTE_CHARS).collect();
-    format!("{}…", cut.trim_end())
-}
-
-/// Characters of markdown markup a quote (taken from the rendered text) does not have.
-fn is_markup(c: char) -> bool {
-    matches!(c, '*' | '_' | '`' | '~' | '\\')
-}
-
-/// `text` without markup and with every run of white space as one space, and for each kept character the byte offset
-/// it came from.
-fn normalized(text: &str) -> (Vec<char>, Vec<usize>) {
-    let (mut chars, mut offsets) = (Vec::new(), Vec::new());
-    for (at, c) in text.char_indices() {
-        if is_markup(c) {
-            continue;
-        }
-        if c.is_whitespace() {
-            if chars.last().is_none_or(|last: &char| *last != ' ') {
-                chars.push(' ');
-                offsets.push(at);
-            }
-            continue;
-        }
-        chars.push(c);
-        offsets.push(at);
-    }
-    (chars, offsets)
-}
-
-/// The first and last line (from 1) of `source` that `comment`'s passage is on, found by its quote with markup and
-/// white space ignored; when the quote is there more than once, the place whose surroundings match the comment's
-/// `before` and `after` best. `None` when it is not there.
-pub fn passage_lines(source: &str, comment: &Comment) -> Option<(usize, usize)> {
-    let (text, offsets) = normalized(source);
-    let quote: Vec<char> = normalized(comment.quote.trim()).0;
-    if quote.is_empty() || quote.len() > text.len() {
-        return None;
-    }
-    let before: Vec<char> = normalized(&comment.before).0;
-    let after: Vec<char> = normalized(&comment.after).0;
-    let score = |start: usize| {
-        let back = text[..start].iter().rev().zip(before.iter().rev()).take_while(|(a, b)| a == b).count();
-        let ahead = text[start + quote.len()..].iter().zip(after.iter()).take_while(|(a, b)| a == b).count();
-        back + ahead
-    };
-    let start = (0..=text.len() - quote.len())
-        .filter(|&start| text[start..start + quote.len()] == quote[..])
-        .max_by_key(|&start| (score(start), std::cmp::Reverse(start)))?;
-    let line = |offset: usize| source[..offset].matches('\n').count() + 1;
-    Some((line(offsets[start]), line(offsets[start + quote.len() - 1])))
 }
 
 /// Send `text` to the session at `record` as one user message: the auth line when a token is known, the message, then
@@ -263,34 +191,6 @@ Address each, then call resolve_comment with its id and a one-line note of what 
         let unread = compose(Path::new("/p/plan.md"), None, &comments[..1]);
         assert!(unread.starts_with("[Gantry review] 1 comment on /p/plan.md:"), "{unread}");
         assert!(unread.contains("c7 · on \"once its"), "no line when the file could not be read: {unread}");
-    }
-
-    #[test]
-    fn passage_lines_ignore_markup_and_span_lines() {
-        let source = "# Spec\n\n- an offer not tapped blocks that kind for `IGNORED_DAYS` (2) days;\n- **Pattern detection** across\n  days (a later step).\n";
-        let found = |quote: &str| passage_lines(source, &comment("c1", quote, ""));
-        assert_eq!(found("IGNORED_DAYS (2) days"), Some((3, 3)));
-        assert_eq!(found("Pattern detection across days"), Some((4, 5)), "a passage over a soft line break");
-        assert_eq!(found("not in the file"), None);
-        assert_eq!(found(""), None);
-    }
-
-    #[test]
-    fn passage_lines_pick_the_place_its_context_matches() {
-        let source = "the cap is 2 a day\n\nlater: the cap is gone\n";
-        let mut second = comment("c1", "the cap", "");
-        second.before = "later: ".into();
-        second.after = " is gone".into();
-        assert_eq!(passage_lines(source, &second), Some((3, 3)));
-        assert_eq!(passage_lines(source, &comment("c2", "the cap", "")), Some((1, 1)), "no context: the first one");
-    }
-
-    #[test]
-    fn a_long_quote_is_cut() {
-        let long = "word ".repeat(40);
-        let cut = short_quote(&long);
-        assert!(cut.ends_with('…') && cut.chars().count() <= MAX_QUOTE_CHARS + 1, "{cut}");
-        assert_eq!(short_quote("a\n  b"), "a b", "on one line");
     }
 
     #[test]

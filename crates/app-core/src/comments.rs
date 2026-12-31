@@ -274,6 +274,8 @@ pub struct ListRow {
     pub quote: String,
     /// Where the passage is now: its block, `None` when lost (`PASSAGE_CHANGED`).
     pub block: Option<usize>,
+    /// It can be deleted: open or resolved (a sent one waits on Claude).
+    pub deletable: bool,
 }
 
 /// The list's rows, oldest first: resolved comments only with `show_resolved`.
@@ -290,6 +292,7 @@ pub fn list_rows(comments: &[Comment], placed: &[Placed], show_resolved: bool) -
                 Found::At { block, .. } => Some(block),
                 Found::Lost => None,
             }),
+            deletable: comment.state != CommentState::Sent,
         })
         .collect()
 }
@@ -577,6 +580,18 @@ mod tests {
         let ids = |rows: Vec<ListRow>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
         assert_eq!(ids(list_rows(&comments, &placed, false)), ["c1", "c3"]);
         assert_eq!(ids(list_rows(&comments, &placed, true)), ["c1", "c2", "c3"]);
+    }
+
+    #[test]
+    fn list_rows_can_be_deleted_unless_sent_even_when_lost() {
+        let comments = vec![
+            on("c1", CommentState::Open, "gone passage", 0),
+            on("c2", CommentState::Resolved, "text", 0),
+            on("c3", CommentState::Sent, "text", 0),
+        ];
+        let rows = list_rows(&comments, &place(&["the text was rewritten"], &comments), true);
+        assert_eq!(rows[0].block, None, "its passage is gone");
+        assert_eq!(rows.iter().map(|row| row.deletable).collect::<Vec<_>>(), [true, true, false]);
     }
 
     #[test]

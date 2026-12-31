@@ -304,6 +304,8 @@ pub(crate) enum PreviewEvent {
     DeleteAllComments,
     /// Send the active file's open comments.
     SendComments,
+    /// Copy the active file's open comments as one message.
+    CopyComments,
 }
 
 /// Whether the "Add a comment" chip shows: a markdown file, a released selection with something in it, no card open.
@@ -514,8 +516,8 @@ const COMMENT_BAR_ROOM: f32 = 40.0;
 /// The comments list's width in px at UI scale 1 (narrower in a narrow pane).
 const COMMENT_LIST_WIDTH: f32 = 440.0;
 
-/// About how much of a comments list row is not its text (padding, gap, state pill), in px at UI scale 1.
-const LIST_ROW_CHROME: f32 = 110.0;
+/// About how much of a comments list row is not its text (padding, gaps, state pill, ×), in px at UI scale 1.
+const LIST_ROW_CHROME: f32 = 136.0;
 
 /// The comments card shown for a clicked highlight, margin marker or list row.
 struct Viewing {
@@ -751,6 +753,8 @@ pub(crate) struct PreviewView {
     md_estimate: Option<(f32, f32)>,
     /// The code block whose Copy button shows `Copied`, with the timer that puts the label back.
     copied: Option<(usize, Task<()>)>,
+    /// The comment bar's copy button shows `Copied`: the timer that puts the icon back.
+    comments_copied: Option<Task<()>>,
     /// The Undo bar: its text, the number of the close it belongs to and the timer that hides it.
     undo: Option<(String, u64, Task<()>)>,
     /// Counts the closes shown, so an old timer never hides a newer bar.
@@ -956,6 +960,7 @@ impl PreviewView {
             md_list: ListState::new(0, ListAlignment::Top, px(400.)),
             md_doc: None,
             copied: None,
+            comments_copied: None,
             undo: None,
             undo_gen: 0,
             undo_fading: false,
@@ -1009,6 +1014,7 @@ impl PreviewView {
             self.panning = None;
             self.md_doc = None;
             self.copied = None;
+            self.comments_copied = None;
             self.chip_at = None;
             // A comment belongs to the file it was written on.
             if !same_path {
@@ -1079,6 +1085,9 @@ impl PreviewView {
             }
             _ => Vec::new(),
         });
+        if self.model.comments.as_ref().is_some_and(|file| file.comments.is_empty()) {
+            self.list_open = false;
+        }
         // Other content (loading, an error) keeps the selection, so Text -> Loading -> Text on one file still has it.
         if let Content::Text { doc, .. } = &self.model.content {
             self.selection = self.selection.and_then(|selection| {
@@ -1121,6 +1130,22 @@ impl PreviewView {
             .ok();
         });
         self.copied = Some((block, timer));
+        cx.notify();
+    }
+
+    /// Ask for the open comments on the clipboard and show `Copied` in the comment bar for 1.5 s.
+    fn copy_comments(&mut self, cx: &mut Context<Self>) {
+        cx.emit(PreviewEvent::Focused);
+        cx.emit(PreviewEvent::CopyComments);
+        // A second click replaces the timer: dropping the old task cancels it.
+        self.comments_copied = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                this.comments_copied = None;
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -1545,8 +1570,8 @@ impl PreviewView {
             && self.model.comments.as_ref().is_some_and(|file| !file.comments.is_empty())
     }
 
-    /// The floating bar above the text size bar: the counts (a click opens the list) and, while comments wait, Send
-    /// comments (dimmed with the reason when a Send cannot go), with the amber bypass line above it.
+    /// The floating bar above the text size bar: the counts (a click opens the list) and, while comments wait, a copy
+    /// button and Send comments (dimmed with the reason when a Send cannot go), with the amber bypass line above it.
     fn comment_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let file = self.model.comments.as_ref()?;
         let label = bar_label(file.open_count(), file.sent_count(), file.resolved_count())?;
@@ -1576,6 +1601,26 @@ impl PreviewView {
                     el.tooltip(hover_card::tooltip(plain_card(&reason)))
                 })
                 .child("Send comments")
+        });
+        let copy = label.send.then(|| {
+            let button = div()
+                .id("comments-copy")
+                .flex_none()
+                .px(theme.ui(8.))
+                .h(theme.ui(24.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.tokens.surface)))
+                .tooltip(hover_card::tooltip(plain_card("Copy comments")))
+                .on_click(cx.listener(|this, _, _, cx| this.copy_comments(cx)));
+            if self.comments_copied.is_some() {
+                button.child("Copied")
+            } else {
+                let icon = svg().path(crate::assets::COPY_ICON).size(theme.ui(12.));
+                button.child(icon.text_color(rgb(theme.tokens.muted)))
+            }
         });
         let pill = div()
             .id("comments-bar")
@@ -1623,6 +1668,7 @@ impl PreviewView {
                     )
                     .child(label.count),
             )
+            .children(copy)
             .children(send);
         let bypass = label.send && self.model.bypass;
         let bar = div()
@@ -1656,7 +1702,7 @@ impl PreviewView {
     }
 
     /// The comments list over the body, above the bar: a row per comment (state tag, text, quote or "passage
-    /// changed"; a click scrolls to its passage) and Show resolved / Hide resolved when some are resolved.
+    /// changed"; a click scrolls to its passage; an × deletes an open or resolved one) and Show resolved / Hide resolved when some are resolved.
     fn comment_list(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if !self.list_open {
             return None;
@@ -1667,10 +1713,36 @@ impl PreviewView {
         let animate = cx.global::<SettingsStore>().settings().animate_ui && window.is_window_active();
         let label_rtl = cx.global::<SettingsStore>().settings().window.right_to_left;
         let width = theme.ui(COMMENT_LIST_WIDTH).min(self.md_list.viewport_bounds().size.width - theme.ui(20.));
-        // The row's padding, gap and state pill come off the text's width.
+        // The row's padding, gaps, state pill and × come off the text's width.
         let text_width = (f32::from(width) / theme.ui_scale - LIST_ROW_CHROME).max(0.0);
+        // A host that is away takes no changes.
+        let can_change = !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add);
         let items = rows.into_iter().enumerate().map(|(n, row)| {
-            let ListRow { id, state, text, quote, block } = row;
+            let ListRow { id, state, text, quote, block, deletable } = row;
+            let delete = (deletable && can_change).then(|| {
+                let id = id.clone();
+                div()
+                    .id(("comment-row-delete", n))
+                    .flex_none()
+                    .mt(theme.ui(2.))
+                    .size(theme.ui(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SMALL))
+                    .cursor_pointer()
+                    // Red like the file tabs' close button.
+                    .hover(|style| style.bg(rgba((theme.tokens.danger << 8) | 0x24)))
+                    .tooltip(hover_card::tooltip(plain_card("Delete comment")))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        // Not a click on the row, which goes to the passage.
+                        cx.stop_propagation();
+                        cx.emit(PreviewEvent::DeleteComment(id.clone()));
+                    }))
+                    .child(
+                        svg().path(CLOSE_ICON).size(theme.ui(10.)).text_color(rgba((theme.tokens.danger << 8) | 0xc7)),
+                    )
+            });
             let place = match block {
                 Some(_) => div().child(bidi_label(&format!("“{}”", comment_card::one_line(&quote)), label_rtl)),
                 None => div().italic().child(PASSAGE_CHANGED),
@@ -1702,9 +1774,9 @@ impl PreviewView {
                         )))
                         .child(place.text_xs().text_color(rgb(theme.tokens.muted)).truncate()),
                 )
+                .children(delete)
         });
-        let can_delete =
-            !file.deletable_ids().is_empty() && !self.model.send_block.as_ref().is_some_and(SendBlock::blocks_add);
+        let can_delete = !file.deletable_ids().is_empty() && can_change;
         let delete_all = can_delete.then(|| {
             div()
                 .id("comments-delete-all")
